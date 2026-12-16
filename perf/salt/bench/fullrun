@@ -2,7 +2,9 @@
 set -euo pipefail
 mode=$1; name=$2
 args=(--arg path "$PWD/tree" --arg checkMeta true --show-trace)
-if [[ "$mode" == parallel ]]; then
+if [[ "$mode" == eight ]]; then
+  cmd=(bash ./eight)
+elif [[ "$mode" == parallel ]]; then
   cmd=(bash ./parallel)
 elif [[ "$mode" == 0 ]]; then
   cmd=(nix-env -f "${EXPR:-../outpaths.nix}" -qaP --no-name --out-path "${args[@]}")

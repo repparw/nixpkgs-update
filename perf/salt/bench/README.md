@@ -2,6 +2,8 @@
 
 The prototype runs the updater’s release expression with a Nix filter. It keeps the attribute names that nix-env accepts, uses builtins.tryEval on each value and checks the declared output names against the returned paths. The scratch harness records any remaining error. Do not consume a partial run.
 
+The [controlled eight-range experiment](controlled.md) holds partitioning and garbage collection constant to measure the effect of running two queries at once.
+
 ## Salt 3008.5 to 3008.6
 
 Median (min–max) of three edited-tree passes on the same revision. Both split timings include the extra alias query.

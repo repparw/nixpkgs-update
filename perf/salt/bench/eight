@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${FANOUT:?set FANOUT to 1 or 2}"
+[[ $FANOUT == 1 || $FANOUT == 2 ]]
+export GC_MARKERS=1
+mkdir "$RESDIR/parts"
+printf '%s\n' 7 3 2 6 4 0 1 5 | xargs -P "$FANOUT" -n 1 bash -ec '
+  bounds=("" d h k p python q tests "")
+  i=$1
+  export LOW="${bounds[i]}" HIGH="${bounds[i+1]}"
+  out="$RESDIR/parts/$i"
+  /run/current-system/sw/bin/time -f "%e %U %S %M %x" -o "$out.time" \
+    nix-env -f ./slices.nix -qaP --no-name --out-path --arg path "$PWD/tree" \
+    --arg checkMeta true --show-trace >"$out.out" 2>"$out.err"
+' _
+cat "$RESDIR"/parts/{0..7}.out > "$RESDIR/combined"
+python3 reconcile.py
