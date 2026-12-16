@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -eu
+rev=$1
+python3 alias.py "$rev-split"
+EXPR=./aliases.nix KEEP="$PWD/$rev-split-aliases.json" bash fullrun 0 "$rev-aliases"
+python3 - "$rev" <<'PY'
+from audit import read,compare
+from pathlib import Path
+import json,sys
+rev=sys.argv[1]
+base=read(rev+'-split')
+mask=json.loads(Path(rev+'-split-aliases.json').read_text())
+def iter_mask(m,pre=''):
+    for k,v in m.items():
+        if v:yield from iter_mask(v,pre+k+'.')
+        else:yield pre+k
+joint=read(rev+'-aliases')
+ref={k:base[k] for k in iter_mask(mask)}
+assert joint.items()<=ref.items()
+discard=ref.keys()-joint.keys()
+print('same-object duplicates',len(discard),sorted(discard)[:20])
+for key in discard:del base[key]
+Path(rev+'-reference.json').write_text(json.dumps(base,sort_keys=True))
+for key in [rev+'-j1',rev+'-j2']:
+    if Path('full',key,'time').exists():
+        compare(base,read(key))
+PY

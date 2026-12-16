@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -eu
+case "${0##*/}" in
+  nix)
+    echo metadata >> "$TRACE"
+    case "$*" in
+      *" edit "*) echo "$PWD/package.nix" ;;
+      *hasAttr*) echo true ;;
+      *"p.version"*) cut -d '"' -f2 package.nix ;;
+      *" log "*) echo "fixture failure" ;;
+      *) echo "" ;;
+    esac ;;
+  nix-env)
+    stage=baseline
+    if grep -q '"2.0"' package.nix; then stage=edited; fi
+    echo "$stage" >> "$TRACE"
+    if [[ $stage == edited && ( $CASE == eval-failure || $CASE == both-fail ) ]]; then exit 9; fi
+    "$REAL_ENV" "$@" > "$TRACE.$stage"
+    cat "$TRACE.$stage" ;;
+  nix-shell)
+    echo rewrite >> "$TRACE"
+    if [[ $CASE != noop ]]; then sed -i 's/"1.0"/"2.0"/' package.nix; fi ;;
+  nix-build)
+    if [[ "$*" == *" -E "* ]]; then echo tests >> "$TRACE"; exit 0; fi
+    echo build >> "$TRACE"
+    if [[ $CASE == build-failure || $CASE == both-fail ]]; then exit 19; fi
+    ln -s "$HOME/output" result ;;
+  nixpkgs-review)
+    echo review >> "$TRACE"
+    dir="$XDG_CACHE_HOME/nixpkgs-review/rev-$2"
+    mkdir -p "$dir"
+    echo 'fixture review' > "$dir/report.md" ;;
+  gist) cat >/dev/null; echo offline ;;
+  tree) echo offline ;;
+  *) exit 127 ;;
+esac

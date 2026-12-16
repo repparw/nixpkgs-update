@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mode=$1; name=$2
+args=(--arg path "$PWD/tree" --arg checkMeta true --show-trace)
+if [[ "$mode" == parallel ]]; then
+  cmd=(bash ./parallel)
+elif [[ "$mode" == 0 ]]; then
+  cmd=(nix-env -f "${EXPR:-../outpaths.nix}" -qaP --no-name --out-path "${args[@]}")
+else
+  cmd=("$(cat ../nej.path)" --workers "$mode" --max-memory-size "$((10300/mode))" --no-instantiate --select "$(cat ../wrapper.nix)" --apply 'drv: { declared = drv.outputs or [ "out" ]; }' "${args[@]}" ../outpaths.nix)
+fi
+export RESDIR="$PWD/full/$name"
+mkdir -p "$RESDIR"
+exec systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p CPUQuota=200% nice -n 18 ionice -c 3 env HOME="$PWD/home" NIX_REMOTE=dummy:// NIX_PATH='' NIX_CONFIG=$'allow-import-from-derivation = false\nsubstituters =\nmax-jobs = 0\nflake-registry =' bash -c '
+set -u
+cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+for i in cpu.max memory.max memory.swap.max; do cat "$cg/$i"; done > "$RESDIR/limits"
+/run/current-system/sw/bin/time -f "%e %U %S %M %x" -o "$RESDIR/time" timeout -k 15s 900 "$@" > "$RESDIR/out" 2>"$RESDIR/err"
+status=$?
+cat "$cg/memory.peak" > "$RESDIR/peak"
+cat "$cg/cpu.stat" > "$RESDIR/cpustat"
+exit $status' _ "${cmd[@]}"

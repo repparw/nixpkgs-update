@@ -1,0 +1,59 @@
+0 495 669
+wall 4.27582 4.33143 4.43572
+cpu 4.55734 4.62261 4.77627
+parse 0.00069 0.00084 0.0009
+bytes 65333 65333.0 65333
+1 495 669
+wall 4.32777 4.40479 4.508
+cpu 4.29154 4.36341 4.45996
+parse 0.00277 0.00287 0.00321
+bytes 236050 236052.0 236053
+2 495 669
+wall 3.2662 3.34499 3.43913
+cpu 6.29301 6.42886 6.60539
+parse 0.00285 0.00298 0.00333
+bytes 236097 236108.5 236117
+edited-split 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.056 wall 228.31 cpu 276.88 peak GiB 7.31
+edited-j1 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.51 wall 227.91 cpu 228.74 peak GiB 10.35
+extra 0 [] missing 0 [] changed 0 []
+old minus new 0 reject
+edited-j2 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.515 wall 159.21 cpu 308.54 peak GiB 10.11
+extra 0 [] missing 0 [] changed 0 []
+old minus new 0 reject
+base 84718 141874 errors 0 digest cea6c28b4777858a parse 0.054 wall 232.63 cpu 281.13 peak GiB 7.33
+edited-split 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.05 wall 228.31 cpu 276.88 peak GiB 7.31
+extra 0 [] missing 0 [] changed 7 ['pyinfra.x86_64-linux', 'python313Packages.pyinfra.x86_64-linux', 'python313Packages.pytest-testinfra.x86_64-linux', 'python314Packages.pyinfra.x86_64-linux', 'python314Packages.pytest-testinfra.x86_64-linux', 'release-checks', 'salt.x86_64-linux']
+old minus new 7 master
+edited-j2 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.512 wall 159.21 cpu 308.54 peak GiB 10.11
+captured before 84718 rows 141874 paths, exit status unavailable
+extra 0 [] missing 0 [] changed 7 ['pyinfra.x86_64-linux', 'python313Packages.pyinfra.x86_64-linux', 'python313Packages.pytest-testinfra.x86_64-linux', 'python314Packages.pyinfra.x86_64-linux', 'python314Packages.pytest-testinfra.x86_64-linux', 'release-checks', 'salt.x86_64-linux']
+old minus new 7 master
+edited-j1 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.497 wall 227.91 cpu 228.74 peak GiB 10.35
+before dist=/nix/store/7phk7dmpvdj3v28p8xhk842q7hr4p3lz-salt-3008.5-dist;/nix/store/wmn35a3kxnd07z7ja7np6542j52z4rkz-salt-3008.5 after dist=/nix/store/2c9y4pkdqll5mbmgrffpkkram95837yg-salt-3008.6-dist;/nix/store/2lfbmiiww6s8hkzd1bs54j2rjyrj5pxj-salt-3008.6
+Parent reference and captured JSON match exactly
+extra 0 [] missing 0 [] changed 7 ['pyinfra.x86_64-linux', 'python313Packages.pyinfra.x86_64-linux', 'python313Packages.pytest-testinfra.x86_64-linux', 'python314Packages.pyinfra.x86_64-linux', 'python314Packages.pytest-testinfra.x86_64-linux', 'release-checks', 'salt.x86_64-linux']
+old minus new 7 master
+Groups of same outputs in multiple partitions: 474 rows 1221
+base-aliases 1221 2352 errors 0 digest 1fce1acd9387245e parse 0.001 wall 7.21 cpu 8.86 peak GiB 1.65
+same-object duplicates 0 []
+Groups of same outputs in multiple partitions: 474 rows 1221
+edited-aliases 1221 2352 errors 0 digest 1fce1acd9387245e parse 0.001 wall 7.10 cpu 8.76 peak GiB 1.65
+same-object duplicates 0 []
+
+Haskell parser on reference and converted JSON (identical)
+(84719,84719,7,7)
+["","pyinfra","python313Packages.pyinfra","python313Packages.pytest-testinfra","python314Packages.pyinfra","python314Packages.pytest-testinfra","salt"]
+master
+
+Two-process nix-env and alias check
+edited-parallel 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.049 wall 139.75 cpu 260.56 peak GiB 6.21
+Groups of same outputs in multiple partitions: 530 rows 1356
+edited-parallel 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.056 wall 139.75 cpu 260.56 peak GiB 6.21
+edited-parallel-aliases 1356 2604 errors 0 digest b2586b131297f3d1 parse 0.001 wall 7.60 cpu 9.21 peak GiB 1.83
+same-object duplicates 0 []
+edited-j1 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.5 wall 227.91 cpu 228.74 peak GiB 10.35
+extra 0 [] missing 0 [] changed 0 []
+old minus new 0 reject
+edited-j2 84718 141874 errors 0 digest d56c9a1d95544653 parse 0.495 wall 159.21 cpu 308.54 peak GiB 10.11
+extra 0 [] missing 0 [] changed 0 []
+old minus new 0 reject

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p home
+exec systemd-run --user --scope -q -p MemoryMax=3500M -p MemorySwapMax=0 -p CPUQuota=200% nice -n 18 ionice -c 3 env HOME="$PWD/home" NIX_REMOTE=dummy:// NIX_PATH='' NIX_CONFIG=$'allow-import-from-derivation = false\nsubstituters =\nmax-jobs = 0\nflake-registry =' "$@"

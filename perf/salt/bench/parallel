@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# All children including the launcher share the limits set in fullrun.
+export GC_MARKERS=1
+export TMP_RANGE="$RESDIR/parts"
+mkdir -p "$TMP_RANGE"
+printf '%s\n' 2 5 1 4 3 8 6 0 7 | xargs -P 2 -n 1 bash -ec '
+  bounds=("" d h k p python q tests th "")
+  i=$1
+  export LOW="${bounds[i]}" HIGH="${bounds[i+1]}"
+  /run/current-system/sw/bin/time -f "%e %U %S %M %x" -o "$TMP_RANGE/$i.time" nix-env -f ./slices.nix -qaP --no-name --out-path --arg path "$PWD/tree" --arg checkMeta true --show-trace >"$TMP_RANGE/$i.out" 2>"$TMP_RANGE/$i.err"
+' _
+cat "$TMP_RANGE"/{0..8}.out

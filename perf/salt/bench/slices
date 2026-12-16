@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -eu
+name=$1
+export EXPR=./slices.nix
+mkdir -p "full/$name"
+lo=
+for hi in h p q ''; do
+    d="$name-${lo:-start}"
+    if ! test -s "full/$d/out" || ! grep -q ' 0$' "full/$d/time"; then
+       LOW="$lo" HIGH="$hi" bash fullrun 0 "$d" || exit $?
+    fi
+    lo=$hi
+done
+cat full/"$name"-{start,h,p,q}/out >full/"$name"/out
+awk '{w+=$1;u+=$2;s+=$3;r=(r>$4?r:$4)}END{print w,u,s,r,0}' full/"$name"-{start,h,p,q}/time >full/"$name"/time
+sort -nr full/"$name"-{start,h,p,q}/peak | head -1 >full/"$name"/peak

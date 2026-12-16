@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+old=990177a0839e0aabf3a3f28f71be2bdc8c4d3624.nix
+new=7cd98d60280a662ac98d0130c99fce38d04b3ecc.nix
+salt=tree/pkgs/by-name/sa/salt/package.nix
+trap 'cp "$new" "$salt"' EXIT
+cmp "$new" "$salt"
+bash fullrun 2 edited-j2
+python3 audit.py edited-split edited-j2
+cp "$old" "$salt"
+bash fullrun 2 base-j2
+python3 audit.py base-j2 edited-j2
+bash slices base-split
+bash verify-aliases base
+python3 - <<'PY'
+from audit import read,compare
+from pathlib import Path
+import json
+a,b=[json.loads(Path(n+'-reference.json').read_text()) for n in ('base','edited')]
+compare(a,b)
+for k in a:
+    if a[k]!=b.get(k):print(k,a[k],b.get(k))
+for name,ref in [('base-j2',a),('edited-j1',b),('edited-j2',b)]:
+    r=read(name)
+    compare(ref,r)
+    assert ref==r
+PY
