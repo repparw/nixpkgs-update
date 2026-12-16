@@ -11,7 +11,7 @@ else
 fi
 export RESDIR="$PWD/full/$name"
 mkdir -p "$RESDIR"
-exec systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p CPUQuota=200% nice -n 18 ionice -c 3 env HOME="$PWD/home" NIX_REMOTE=dummy:// NIX_PATH='' NIX_CONFIG=$'allow-import-from-derivation = false\nsubstituters =\nmax-jobs = 0\nflake-registry =' bash -c '
+exec systemd-run --user --scope -q -p MemoryMax="${EVAL_MEMORY_LIMIT:-12G}" -p MemorySwapMax=0 -p CPUQuota=200% nice -n 18 ionice -c 3 env HOME="$PWD/home" NIX_REMOTE=dummy:// NIX_PATH='' NIX_CONFIG=$'allow-import-from-derivation = false\nsubstituters =\nmax-jobs = 0\nflake-registry =' bash -c '
 set -u
 cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
 for i in cpu.max memory.max memory.swap.max; do cat "$cg/$i"; done > "$RESDIR/limits"

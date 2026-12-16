@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset EVAL_MEMORY_LIMIT GC_MARKERS GC_MAXIMUM_HEAP_SIZE GC_FREE_SPACE_DIVISOR EXPR KEEP LOW HIGH
+export PYTHONNOUSERSITE=1
+run() {
+  local id=$1 mode=$2 name=$1-$2
+  if test -d "full/$name"; then echo "Output already exists: $name"; return 1; fi
+  echo "START $name $(date -u +%T) $(uptime)"
+  case $mode in
+    unsplit) EVAL_MEMORY_LIMIT=24G bash fullrun 0 "$name";;
+    split) bash slices "$name"; bash verify-aliases "$id";;
+    parallel) bash fullrun parallel "$name"; bash verify-nine "$id";;
+    j1|j2) bash fullrun "${mode#j}" "$name";;
+  esac
+  python3 - "$name" <<'PY'
+from audit import read,compare
+from pathlib import Path
+import sys,json
+name=sys.argv[1]
+rows=read(name)
+expected=json.loads(Path('edited-reference.json').read_text())
+base=json.loads(Path('base-reference.json').read_text())
+if name.endswith('-parallel'): rows=json.loads(Path(name+'-reference.json').read_text())
+if name.endswith('-split'): rows=json.loads(Path(name[:-6]+'-reference.json').read_text())
+assert len(rows)==84718 and sum(v.count(';')+1 for v in rows.values())==141874
+assert rows==expected, name
+compare(base,rows)
+print('PASS',name,flush=True)
+PY
+}
+for pair in "$@"; do run "${pair%:*}" "${pair#*:}"; done

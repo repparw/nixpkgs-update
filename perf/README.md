@@ -33,4 +33,4 @@ The worker logs lack phase durations. Compare evaluation work avoided on build f
 
 ## Full evaluator replay
 
-[Salt replay instructions](salt/bench/README.md) and [recorded measurements](salt/evidence/measurements.txt) are separate from the quick tests. Use an isolated copy and the documented limits. The recorded full-tree comparison covers one edit, with no successful unsplit timing. It does not establish a speedup over the deployed command. Repeat with independent revisions and error cases before changing evaluators.
+[Salt replay instructions](salt/bench/README.md) and [recorded measurements](salt/evidence/measurements.txt) are separate from the quick tests. Use an isolated copy and the documented limits. The [repeated full-tree measurements](salt/evidence/timings.json) cover five configurations on one edit. The unsplit runs required a higher memory limit. Repeat with independent revisions and error cases before changing evaluators.
