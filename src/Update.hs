@@ -8,11 +8,16 @@
 {-# OPTIONS_GHC -fno-warn-type-defaults #-}
 
 module Update
-  ( addPatched,
+  ( PostRewriteMetadata (..),
+    PreRewriteMetadata (..),
+    addPatched,
     assertNotUpdatedOn,
     cveAll,
     cveReport,
+    fetchPostRewriteMetadata,
+    fetchPreRewriteMetadata,
     prMessage,
+    resolvePublishSrcUrl,
     sourceGithubAll,
     updatePackage,
   )
@@ -199,6 +204,56 @@ checkExistingUpdate log updateEnv existingCommitMsg attrPath = do
   -- if this run updates the package to a newer version.
   GH.checkExistingUpdatePR updateEnv attrPath
 
+data PreRewriteMetadata = PreRewriteMetadata
+  { preOldHash :: Text,
+    preOldSrcUrl :: Text,
+    preOldRev :: Text,
+    preOldVerMay :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+fetchPreRewriteMetadata ::
+  (Monad m) =>
+  Bool ->
+  m Text ->
+  m Text ->
+  m Text ->
+  m (Maybe Text) ->
+  m PreRewriteMetadata
+fetchPreRewriteMetadata hasUpdateScript getHashAction getSrcUrlAction getRevAction getVerAction = do
+  oldHash <- if hasUpdateScript then pure "" else getHashAction
+  oldSrcUrl <- getSrcUrlAction
+  oldRev <- if hasUpdateScript then pure "" else getRevAction
+  oldVerMay <- getVerAction
+  pure $ PreRewriteMetadata oldHash oldSrcUrl oldRev oldVerMay
+
+data PostRewriteMetadata = PostRewriteMetadata
+  { postNewSrcUrl :: Maybe Text,
+    postNewHash :: Text,
+    postNewRev :: Text,
+    postNewVerMay :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+fetchPostRewriteMetadata ::
+  (Monad m) =>
+  Bool ->
+  m Text ->
+  m Text ->
+  m Text ->
+  m (Maybe Text) ->
+  m PostRewriteMetadata
+fetchPostRewriteMetadata hasUpdateScript getSrcUrlAction getHashAction getRevAction getVerAction = do
+  newSrcUrlMay <- if hasUpdateScript then pure Nothing else Just <$> getSrcUrlAction
+  newHash <- if hasUpdateScript then pure "" else getHashAction
+  newRev <- if hasUpdateScript then pure "" else getRevAction
+  newVerMay <- getVerAction
+  pure $ PostRewriteMetadata newSrcUrlMay newHash newRev newVerMay
+
+resolvePublishSrcUrl :: (Monad m) => Maybe Text -> m Text -> m Text
+resolvePublishSrcUrl (Just url) _ = pure url
+resolvePublishSrcUrl Nothing getSrcUrlAction = getSrcUrlAction
+
 updateAttrPath ::
   (Text -> IO ()) ->
   Text ->
@@ -244,10 +299,13 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     -- Get the original values for diffing purposes
     derivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    oldHash <- Nix.getHash attrPath <|> pure ""
-    oldSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    oldRev <- Nix.getAttrString "rev" attrPath <|> pure ""
-    oldVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
+    PreRewriteMetadata oldHash oldSrcUrl oldRev oldVerMay <-
+      fetchPreRewriteMetadata
+        hasUpdateScript
+        (Nix.getHash attrPath <|> pure "")
+        (Nix.getSrcUrl attrPath <|> pure "")
+        (Nix.getAttrString "rev" attrPath <|> pure "")
+        (rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath))
 
     tryAssert
       "The derivation has no 'version' attribute, so do not know how to figure out the version while doing an updateScript update"
@@ -272,10 +330,13 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       (diffAfterRewrites /= T.empty)
     lift . log $ "Diff after rewrites:\n" <> diffAfterRewrites
     updatedDerivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    newSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    newHash <- Nix.getHash attrPath <|> pure ""
-    newRev <- Nix.getAttrString "rev" attrPath <|> pure ""
-    newVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
+    PostRewriteMetadata newSrcUrlMay newHash newRev newVerMay <-
+      fetchPostRewriteMetadata
+        hasUpdateScript
+        (Nix.getSrcUrl attrPath <|> pure "")
+        (Nix.getHash attrPath <|> pure "")
+        (Nix.getAttrString "rev" attrPath <|> pure "")
+        (rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath))
 
     tryAssert
       "The derivation has no 'version' attribute, so do not know how to figure out the version while doing an updateScript update"
@@ -283,6 +344,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     -- Sanity checks to make sure the PR is worth opening
     unless hasUpdateScript do
+      let newSrcUrl = fromMaybe "" newSrcUrlMay
       when (derivationContents == updatedDerivationContents) $ throwE "No rewrites performed on derivation."
       when (oldSrcUrl /= "" && oldSrcUrl == newSrcUrl) $ throwE "Source url did not change. "
       when (oldHash /= "" && oldHash == newHash) $ throwE "Hashes equal; no update necessary"
@@ -356,7 +418,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
                       then "staging-nixos"
                       else "master"
               else "staging"
-    publishPackage log updateEnv' oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
+    publishPackage log updateEnv' oldSrcUrl newSrcUrlMay attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
 
   case successOrFailure of
     Left failure -> do
@@ -368,7 +430,7 @@ publishPackage ::
   (Text -> IO ()) ->
   UpdateEnv ->
   Text ->
-  Text ->
+  Maybe Text ->
   Text ->
   Text ->
   Text ->
@@ -376,7 +438,7 @@ publishPackage ::
   [Text] ->
   Bool ->
   ExceptT Text IO ()
-publishPackage log updateEnv oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs branchExists = do
+publishPackage log updateEnv oldSrcUrl newSrcUrlMay attrPath result opReport prBase rewriteMsgs branchExists = do
   cacheTestInstructions <- doCache log updateEnv result
   resultCheckReport <-
     case Skiplist.checkResult (packageName updateEnv) of
@@ -386,6 +448,7 @@ publishPackage log updateEnv oldSrcUrl newSrcUrl attrPath result opReport prBase
   metaHomepage <- Nix.getHomepage attrPath <|> return T.empty
   metaChangelog <- Nix.getChangelog attrPath <|> return T.empty
   cveRep <- liftIO $ cveReport updateEnv
+  newSrcUrl <- resolvePublishSrcUrl newSrcUrlMay (Nix.getSrcUrl attrPath <|> pure "")
   releaseUrl <- GH.releaseUrl updateEnv newSrcUrl <|> return ""
   compareUrl <- GH.compareUrl oldSrcUrl newSrcUrl <|> return ""
   maintainers <- Nix.getMaintainers attrPath
