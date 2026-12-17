@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 
@@ -10,17 +11,26 @@ module Outpaths
     packageRebuilds,
     numPackageRebuilds,
     outpathReport,
+    parseResultsBS,
+    lookupOutPathByRev,
   )
 where
 
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BSL
 import Data.List (sort)
 import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as T
+import qualified Data.Text.Encoding.Error as T
 import qualified Data.Text.IO as T
 import qualified Data.Vector as V
+import Data.Word (Word8)
+import GHC.IO.Exception (IOErrorType (InvalidArgument))
 import qualified Git
 import OurPrelude
 import qualified System.Directory
+import System.IO.Error (mkIOError)
 import qualified System.Posix.Files as F
 import Text.Parsec (parse)
 import Text.Parser.Char
@@ -96,7 +106,7 @@ in
   )
 |]
 
-outPath :: (MonadIO m) => ExceptT Text m Text
+outPath :: (MonadIO m) => ExceptT Text m BS.ByteString
 outPath = do
   cacheDir <- liftIO $ Utils.outpathCacheDir
   let outpathFile = (cacheDir </> "outpaths.nix")
@@ -104,7 +114,7 @@ outPath = do
   liftIO $ putStrLn "[outpaths] eval start"
   currentDir <- liftIO $ System.Directory.getCurrentDirectory
   result <-
-    ourReadProcessInterleaved_ $
+    ourReadProcessInterleavedBS_ $
       proc
         "nix-env"
         [ "-f",
@@ -121,7 +131,11 @@ outPath = do
           "--show-trace"
         ]
   liftIO $ putStrLn "[outpaths] eval end"
-  pure result
+  let strictBytes = BSL.toStrict result
+  pure $
+    if BS.all (< 0x80) strictBytes
+      then strictBytes
+      else T.encodeUtf8 $ T.decodeUtf8With T.lenientDecode strictBytes
 
 data Outpath = Outpath
   { mayName :: Maybe Text,
@@ -129,12 +143,21 @@ data Outpath = Outpath
   }
   deriving (Eq, Ord, Show)
 
-data ResultLine = ResultLine
-  { package :: Text,
-    architecture :: Text,
-    outpaths :: Vector Outpath
-  }
+data ResultLine
+  = FastResultLine !BS.ByteString !BS.ByteString
+  | SlowResultLine !Text !Text !(Vector Outpath)
   deriving (Eq, Ord, Show)
+
+emptyResultLine :: ResultLine
+emptyResultLine = SlowResultLine "" "" (V.singleton (Outpath Nothing ""))
+
+package :: ResultLine -> Text
+package (FastResultLine attrArch _) =
+  let (prefix, _) = BS.breakEnd (== 46) attrArch
+   in if BS.null prefix
+        then ""
+        else T.decodeUtf8With T.lenientDecode (BS.init prefix)
+package (SlowResultLine pkg _ _) = pkg
 
 -- Example query result line:
 -- testInput :: Text
@@ -150,16 +173,16 @@ currentOutpathSet = do
       paths <- outPath
       dir <- Utils.outpathCacheDir
       let file = dir <> "/" <> T.unpack rev
-      liftIO $ T.writeFile file paths
+      liftIO $ BS.writeFile file paths
       pure paths
-  parse parseResults "outpath" op & fmapL tshow & hoistEither
+  parseResultsBS op & hoistEither
 
 currentOutpathSetUncached :: (MonadIO m) => ExceptT Text m (Set ResultLine)
 currentOutpathSetUncached = do
   op <- outPath
-  parse parseResults "outpath" op & fmapL tshow & hoistEither
+  parseResultsBS op & hoistEither
 
-lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe Text)
+lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe BS.ByteString)
 lookupOutPathByRev rev = do
   dir <- Utils.outpathCacheDir
   let file = dir <> "/" <> T.unpack rev
@@ -167,21 +190,139 @@ lookupOutPathByRev rev = do
   case fileExists of
     False -> return Nothing
     True -> do
-      paths <- liftIO $ readFile file
-      return $ Just $ T.pack paths
+      paths <- liftIO $ BS.readFile file
+      if BS.all (< 0x80) paths
+        then pure $ Just paths
+        else case T.decodeUtf8' paths of
+          Right _ -> pure $ Just paths
+          Left decodeErr ->
+            liftIO $
+              ioError $
+                mkIOError InvalidArgument ("invalid UTF-8 in cached outpaths: " <> show decodeErr) Nothing (Just file)
 
 dummyOutpathSetBefore :: Text -> Set ResultLine
-dummyOutpathSetBefore attrPath = S.singleton (ResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath")))
+dummyOutpathSetBefore attrPath = S.singleton (canonicalizeResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath")))
 
 dummyOutpathSetAfter :: Text -> Set ResultLine
-dummyOutpathSetAfter attrPath = S.singleton (ResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath-edited")))
+dummyOutpathSetAfter attrPath = S.singleton (canonicalizeResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath-edited")))
+
+isPrintableAsciiByte :: Word8 -> Bool
+isPrintableAsciiByte b = b >= 32 && b < 127
+
+isNonSpaceAsciiByte :: Word8 -> Bool
+isNonSpaceAsciiByte b = b > 32 && b < 127
+
+isCanonicalAttrArch :: BS.ByteString -> Bool
+isCanonicalAttrArch attrArch =
+  not (BS.null attrArch)
+    && BS.head attrArch /= 46
+    && BS.last attrArch /= 46
+    && BS.all isNonSpaceAsciiByte attrArch
+    && case BS.elemIndexEnd 46 attrArch of
+      Nothing -> True
+      Just idx -> idx > 0 && BS.index attrArch (idx - 1) /= 46
+
+parseLineBS :: BS.ByteString -> Maybe ResultLine
+parseLineBS line
+  | BS.null line = Nothing
+  | otherwise =
+      let (attrArch, rest) = BS.break (== 32) line
+       in if BS.null rest || not (isCanonicalAttrArch attrArch)
+            then Nothing
+            else
+              let rawOutpaths = BS.dropWhile (== 32) rest
+               in if BS.null rawOutpaths || not (BS.all isPrintableAsciiByte rawOutpaths)
+                    then Nothing
+                    else Just $! FastResultLine attrArch rawOutpaths
+
+parseCanonicalTable :: BS.ByteString -> Maybe (Set ResultLine)
+parseCanonicalTable bs =
+  let hasTrailingNewline = BS.last bs == 10
+      body = if hasTrailingNewline then BS.init bs else bs
+   in if BS.null body
+        then Nothing
+        else do
+          baseSet <- go body S.empty
+          pure $
+            if hasTrailingNewline
+              then S.insert emptyResultLine baseSet
+              else baseSet
+  where
+    go remaining acc =
+      case BS.elemIndex 10 remaining of
+        Nothing -> do
+          line <- parseLineBS remaining
+          pure $! S.insert line acc
+        Just idx -> do
+          line <- parseLineBS (BS.take idx remaining)
+          let !acc' = S.insert line acc
+          go (BS.drop (idx + 1) remaining) acc'
+
+parseResultsBS :: BS.ByteString -> Either Text (Set ResultLine)
+parseResultsBS bs
+  | BS.null bs = Right $ S.singleton emptyResultLine
+  | otherwise =
+      case parseCanonicalTable bs of
+        Just resultSet -> Right resultSet
+        Nothing ->
+          parse parseResults "outpath" (T.decodeUtf8With T.lenientDecode bs)
+            & fmapL tshow
+
+canonicalizeResultLine :: Text -> Text -> Vector Outpath -> ResultLine
+canonicalizeResultLine pkg arch outs =
+  case (toCanonicalAttrArch pkg arch, toCanonicalRawOutpaths outs) of
+    (Just attrArch, Just rawOutpaths) -> FastResultLine attrArch rawOutpaths
+    _ -> SlowResultLine pkg arch outs
+
+toCanonicalAttrArch :: Text -> Text -> Maybe BS.ByteString
+toCanonicalAttrArch pkg arch =
+  let pkgBS = T.encodeUtf8 pkg
+      archBS = T.encodeUtf8 arch
+   in if BS.null archBS
+        || BS.elem 46 archBS
+        || not (BS.all isNonSpaceAsciiByte archBS)
+        then Nothing
+        else
+          if BS.null pkgBS
+            then Just archBS
+            else
+              if BS.head pkgBS == 46
+                || BS.last pkgBS == 46
+                || not (BS.all isNonSpaceAsciiByte pkgBS)
+                then Nothing
+                else Just (pkgBS <> "." <> archBS)
+
+toCanonicalRawOutpaths :: Vector Outpath -> Maybe BS.ByteString
+toCanonicalRawOutpaths outs
+  | V.null outs = Nothing
+  | otherwise = do
+      parts <- mapM renderOutpath (V.toList outs)
+      let joined = BS.intercalate ";" parts
+      if BS.null joined || BS.head joined == 32
+        then Nothing
+        else Just joined
+  where
+    renderOutpath (Outpath mName path) =
+      let pathBS = T.encodeUtf8 path
+       in if not (BS.all isPrintableAsciiByte pathBS) || BS.elem 59 pathBS
+            then Nothing
+            else case mName of
+              Nothing ->
+                if BS.elem 61 pathBS
+                  then Nothing
+                  else Just pathBS
+              Just name ->
+                let nameBS = T.encodeUtf8 name
+                 in if not (BS.all isPrintableAsciiByte nameBS) || BS.elem 61 nameBS
+                      then Nothing
+                      else Just (nameBS <> "=" <> pathBS)
 
 parseResults :: (CharParsing m) => m (Set ResultLine)
 parseResults = S.fromList <$> parseResultLine `sepEndBy` newline
 
 parseResultLine :: (CharParsing m) => m ResultLine
 parseResultLine =
-  ResultLine
+  canonicalizeResultLine
     <$> (T.dropWhileEnd (== '.') <$> parseAttrpath)
     <*> parseArchitecture
     <* spaces
