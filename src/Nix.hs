@@ -6,6 +6,7 @@ module Nix
     assertOldVersionOn,
     build,
     getAttr,
+    getAttrPathOutpaths,
     getAttrString,
     getChangelog,
     getDerivationFile,
@@ -21,6 +22,7 @@ module Nix
     lookupAttrPath,
     numberOfFetchers,
     numberOfHashes,
+    parseAttrPathOutpathsJson,
     resultLink,
     runUpdateScript,
     fakeHashMatching,
@@ -28,11 +30,15 @@ module Nix
   )
 where
 
+import Data.Aeson (FromJSON (..), eitherDecodeStrict, withObject, (.:), (.:?))
 import Data.Maybe (fromJust)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.Vector as V
 import qualified Git
 import qualified NixpkgsUpdate.Tools as Tools
 import OurPrelude
+import qualified Outpaths
 import System.Exit ()
 import qualified System.Process.Typed as TP
 import Utils (UpdateEnv (..), nixBuildOptions, nixCommonOptions, srcOrMain)
@@ -270,3 +276,111 @@ runUpdateScript attrPath = do
       return (exitCode, "updateScript for " <> attrPath <> " took longer than " <> timeout <> " and timed out. Other output: " <> output)
     _ -> do
       return (exitCode, output)
+
+data SingleAttrOutpathJson = SingleAttrOutpathJson
+  { saoName :: Maybe Text,
+    saoPath :: Text
+  }
+
+instance FromJSON SingleAttrOutpathJson where
+  parseJSON = withObject "SingleAttrOutpathJson" $ \o ->
+    SingleAttrOutpathJson
+      <$> o .:? "name"
+      <*> o .: "path"
+
+data SingleAttrEntryJson = SingleAttrEntryJson
+  { saeArch :: Text,
+    saeOutpaths :: [SingleAttrOutpathJson]
+  }
+
+instance FromJSON SingleAttrEntryJson where
+  parseJSON = withObject "SingleAttrEntryJson" $ \o ->
+    SingleAttrEntryJson
+      <$> o .: "arch"
+      <*> o .: "outpaths"
+
+parseAttrPathOutpathsJson :: Text -> Text -> Either Text [Outpaths.ResultLine]
+parseAttrPathOutpathsJson attrPath rawJson =
+  case eitherDecodeStrict (TE.encodeUtf8 rawJson) :: Either String (Maybe [SingleAttrEntryJson]) of
+    Left decodeErr -> Left (T.pack decodeErr)
+    Right Nothing -> Right []
+    Right (Just entries) -> Right (map toResultLine entries)
+  where
+    toResultLine entry =
+      Outpaths.ResultLine
+        { Outpaths.package = attrPath,
+          Outpaths.architecture = saeArch entry,
+          Outpaths.outpaths =
+            V.fromList
+              [ Outpaths.Outpath (saoName op) (saoPath op)
+              | op <- saeOutpaths entry
+              ]
+        }
+
+singleAttrOutpathsExpr :: String
+singleAttrOutpathsExpr =
+  unlines
+    [ "{ outpathsFile, path, attrPath, checkMeta ? true }:",
+      "let",
+      "  tree = import outpathsFile { inherit checkMeta path; };",
+      "  parts = builtins.filter builtins.isString (builtins.split \"\\\\.\" attrPath);",
+      "  lookup = set: ks:",
+      "    if ks == [] then set",
+      "    else",
+      "      let k = builtins.head ks;",
+      "      in if builtins.isAttrs set && builtins.hasAttr k set",
+      "         then lookup set.${k} (builtins.tail ks)",
+      "         else null;",
+      "  entry = lookup tree parts;",
+      "  drvOutpaths = drv:",
+      "    let outs = drv.outputs or [ \"out\" ];",
+      "    in map (o: {",
+      "      name = if o == \"out\" then null else o;",
+      "      path = drv.${o}.outPath;",
+      "    }) outs;",
+      "in",
+      "  if entry == null then null",
+      "  else if builtins.isAttrs entry && (entry.type or null) == \"derivation\" then",
+      "    [ { arch = entry.system or \"x86_64-linux\"; outpaths = drvOutpaths entry; } ]",
+      "  else if builtins.isAttrs entry then",
+      "    builtins.concatLists (map (arch:",
+      "      let v = entry.${arch};",
+      "      in if builtins.isAttrs v && (v.type or null) == \"derivation\"",
+      "         then [ { inherit arch; outpaths = drvOutpaths v; } ]",
+      "         else []",
+      "    ) (builtins.attrNames entry))",
+      "  else null"
+    ]
+
+-- | Cheap single-attribute outpath precheck using @nix-instantiate --eval@
+-- against @outpaths.nix@ without traversing the full release tree.
+getAttrPathOutpaths ::
+  (MonadIO m) =>
+  FilePath ->
+  FilePath ->
+  Text ->
+  ExceptT Text m [Outpaths.ResultLine]
+getAttrPathOutpaths outpathFile currentDir attrPath = do
+  (stdoutText, _) <-
+    ourReadProcess_ $
+      proc
+        Tools.nixInstantiate
+        [ "--eval",
+          "--strict",
+          "--json",
+          "--arg",
+          "outpathsFile",
+          outpathFile,
+          "--arg",
+          "path",
+          currentDir,
+          "--argstr",
+          "attrPath",
+          T.unpack attrPath,
+          "--arg",
+          "checkMeta",
+          "true",
+          "-E",
+          singleAttrOutpathsExpr
+        ]
+  hoistEither (parseAttrPathOutpathsJson attrPath (T.strip stdoutText))

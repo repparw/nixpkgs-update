@@ -4,7 +4,10 @@
 module Outpaths
   ( currentOutpathSet,
     currentOutpathSetUncached,
-    ResultLine,
+    writeOutpathsNix,
+    Outpath (..),
+    ResultLine (..),
+    attrPathOutpathsChanged,
     dummyOutpathSetBefore,
     dummyOutpathSetAfter,
     packageRebuilds,
@@ -96,11 +99,16 @@ in
   )
 |]
 
+writeOutpathsNix :: (MonadIO m) => m FilePath
+writeOutpathsNix = do
+  cacheDir <- liftIO $ Utils.outpathCacheDir
+  let outpathFile = cacheDir </> "outpaths.nix"
+  liftIO $ T.writeFile outpathFile outPathsExpr
+  pure outpathFile
+
 outPath :: (MonadIO m) => ExceptT Text m Text
 outPath = do
-  cacheDir <- liftIO $ Utils.outpathCacheDir
-  let outpathFile = (cacheDir </> "outpaths.nix")
-  liftIO $ T.writeFile outpathFile outPathsExpr
+  outpathFile <- writeOutpathsNix
   liftIO $ putStrLn "[outpaths] eval start"
   currentDir <- liftIO $ System.Directory.getCurrentDirectory
   result <-
@@ -204,6 +212,29 @@ parseOutpath =
   Outpath
     <$> optional (try (T.pack <$> (many (noneOf "=\n") <* char '=')))
     <*> (T.pack <$> many (noneOf ";\n"))
+
+-- | Compare single-attribute evaluated outpaths against the corresponding
+-- entries in @mergeBaseOutpathSet@.
+--
+-- Returns:
+--   * @Nothing@ if @attrPath@ is absent from @mergeBaseOutpathSet@ or if no
+--     evaluated entries were produced for @attrPath@ (caller should fall back
+--     to the default evaluate-then-build order).
+--   * @Just False@ if @attrPath@ is present and its output paths are unchanged.
+--   * @Just True@ if @attrPath@ is present and at least one output path differs.
+attrPathOutpathsChanged :: Text -> Set ResultLine -> [ResultLine] -> Maybe Bool
+attrPathOutpathsChanged attrPath baselineSet evaluatedLines =
+  let normalize lines' =
+        S.fromList
+          [ (architecture rl, S.fromList (V.toList (outpaths rl)))
+          | rl <- lines',
+            package rl == attrPath
+          ]
+      baseEntries = normalize (S.toList baselineSet)
+      evalEntries = normalize evaluatedLines
+   in if S.null baseEntries || S.null evalEntries
+        then Nothing
+        else Just (baseEntries /= evalEntries)
 
 packageRebuilds :: Set ResultLine -> Vector Text
 packageRebuilds = S.toList >>> fmap package >>> sort >>> V.fromList >>> V.uniq
