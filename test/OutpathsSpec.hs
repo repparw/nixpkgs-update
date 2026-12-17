@@ -9,8 +9,10 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as T
 import qualified Data.Text.Encoding.Error as T
 import qualified Data.Vector as V
+import GHC.IO.Encoding (getLocaleEncoding, setLocaleEncoding)
 import qualified Outpaths
 import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.IO (TextEncoding, latin1, mkTextEncoding, utf8)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 import Text.Parsec (parse)
@@ -89,6 +91,16 @@ withEnvVar key val action =
     (lookupEnv key <* setEnv key val)
     (\old -> maybe (unsetEnv key) (setEnv key) old)
     (const action)
+
+withCachedBytes :: TextEncoding -> BS.ByteString -> IO a -> IO a
+withCachedBytes encoding bytes action =
+  withSystemTempDirectory "outpaths-cache-test" \dir ->
+    withEnvVar "CACHE_DIRECTORY" dir do
+      cacheDir <- Utils.outpathCacheDir
+      BS.writeFile (cacheDir <> "/deadbeef") bytes
+      E.bracket getLocaleEncoding setLocaleEncoding \_ -> do
+        setLocaleEncoding encoding
+        action
 
 main :: IO ()
 main = hspec spec
@@ -171,23 +183,21 @@ spec = do
       expectParity rawWithBadByte edited
 
   describe "lookupOutPathByRev" do
-    it "fails with IOException on a valid cache row plus byte 0xff" do
-      withSystemTempDirectory "outpaths-cache-test" \dir ->
-        withEnvVar "CACHE_DIRECTORY" dir do
-          cacheDir <- Utils.outpathCacheDir
-          let rev = "deadbeef"
-              cacheFile = cacheDir <> "/" <> T.unpack rev
-          BS.writeFile cacheFile ("foo.x86_64-linux  /nix/store/aaa\n" <> BS.singleton 0xff)
-          res <- E.try (Outpaths.lookupOutPathByRev rev) :: IO (Either E.IOException (Maybe BS.ByteString))
-          res `shouldSatisfy` either (const True) (const False)
+    let lookupCache = Outpaths.lookupOutPathByRev "deadbeef"
+        row = "préfix.x86_64-linux  /nix/store/aaa\n"
+        encoded = T.encodeUtf8 row
 
-    it "reads valid UTF-8 cached outpath files" do
-      withSystemTempDirectory "outpaths-cache-test" \dir ->
-        withEnvVar "CACHE_DIRECTORY" dir do
-          cacheDir <- Utils.outpathCacheDir
-          let rev = "cafebabe"
-              cacheFile = cacheDir <> "/" <> T.unpack rev
-              content = "foo.x86_64-linux  /nix/store/aaa\n"
-          BS.writeFile cacheFile content
-          res <- Outpaths.lookupOutPathByRev rev
-          res `shouldBe` Just content
+    it "rejects invalid bytes in a UTF-8 locale" do
+      withCachedBytes utf8 (encoded <> BS.singleton 0xff) $
+        lookupCache `shouldThrow` anyIOException
+
+    it "rejects UTF-8 outside the ASCII range in the C locale" do
+      ascii <- mkTextEncoding "ASCII"
+      withCachedBytes ascii encoded $
+        lookupCache `shouldThrow` anyIOException
+
+    it "decodes non-ASCII cache entries using the locale encoding" do
+      withCachedBytes utf8 encoded $
+        lookupCache `shouldReturn` Just row
+      withCachedBytes latin1 "pr\233fix.x86_64-linux  /nix/store/aaa\n" $
+        lookupCache `shouldReturn` Just row

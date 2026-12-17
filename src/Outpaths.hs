@@ -17,7 +17,6 @@ module Outpaths
 where
 
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Lazy as BSL
 import Data.List (sort)
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -26,11 +25,9 @@ import qualified Data.Text.Encoding.Error as T
 import qualified Data.Text.IO as T
 import qualified Data.Vector as V
 import Data.Word (Word8)
-import GHC.IO.Exception (IOErrorType (InvalidArgument))
 import qualified Git
 import OurPrelude
 import qualified System.Directory
-import System.IO.Error (mkIOError)
 import qualified System.Posix.Files as F
 import Text.Parsec (parse)
 import Text.Parser.Char
@@ -106,7 +103,7 @@ in
   )
 |]
 
-outPath :: (MonadIO m) => ExceptT Text m BS.ByteString
+outPath :: (MonadIO m) => ExceptT Text m Text
 outPath = do
   cacheDir <- liftIO $ Utils.outpathCacheDir
   let outpathFile = (cacheDir </> "outpaths.nix")
@@ -114,7 +111,7 @@ outPath = do
   liftIO $ putStrLn "[outpaths] eval start"
   currentDir <- liftIO $ System.Directory.getCurrentDirectory
   result <-
-    ourReadProcessInterleavedBS_ $
+    ourReadProcessInterleaved_ $
       proc
         "nix-env"
         [ "-f",
@@ -131,11 +128,7 @@ outPath = do
           "--show-trace"
         ]
   liftIO $ putStrLn "[outpaths] eval end"
-  let strictBytes = BSL.toStrict result
-  pure $
-    if BS.all (< 0x80) strictBytes
-      then strictBytes
-      else T.encodeUtf8 $ T.decodeUtf8With T.lenientDecode strictBytes
+  pure result
 
 data Outpath = Outpath
   { mayName :: Maybe Text,
@@ -173,32 +166,24 @@ currentOutpathSet = do
       paths <- outPath
       dir <- Utils.outpathCacheDir
       let file = dir <> "/" <> T.unpack rev
-      liftIO $ BS.writeFile file paths
+      liftIO $ T.writeFile file paths
       pure paths
-  parseResultsBS op & hoistEither
+  parseResultsBS (T.encodeUtf8 op) & hoistEither
 
 currentOutpathSetUncached :: (MonadIO m) => ExceptT Text m (Set ResultLine)
 currentOutpathSetUncached = do
   op <- outPath
-  parseResultsBS op & hoistEither
+  parseResultsBS (T.encodeUtf8 op) & hoistEither
 
-lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe BS.ByteString)
+lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe Text)
 lookupOutPathByRev rev = do
   dir <- Utils.outpathCacheDir
   let file = dir <> "/" <> T.unpack rev
   fileExists <- liftIO $ F.fileExist file
   case fileExists of
     False -> return Nothing
-    True -> do
-      paths <- liftIO $ BS.readFile file
-      if BS.all (< 0x80) paths
-        then pure $ Just paths
-        else case T.decodeUtf8' paths of
-          Right _ -> pure $ Just paths
-          Left decodeErr ->
-            liftIO $
-              ioError $
-                mkIOError InvalidArgument ("invalid UTF-8 in cached outpaths: " <> show decodeErr) Nothing (Just file)
+    -- Cache files use the process locale. Finish decoding before any rewrite.
+    True -> Just <$> liftIO (T.readFile file)
 
 dummyOutpathSetBefore :: Text -> Set ResultLine
 dummyOutpathSetBefore attrPath = S.singleton (canonicalizeResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath")))
