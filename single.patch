@@ -1,0 +1,245 @@
+diff --git a/nixpkgs-update.cabal b/nixpkgs-update.cabal
+index 336b2c9..620c8cc 100644
+--- a/nixpkgs-update.cabal
++++ b/nixpkgs-update.cabal
+@@ -173,6 +173,7 @@ test-suite spec
+   other-modules:
+       CheckSpec
+       DoctestSpec
++      OutpathsSpec
+       ProcessSpec
+       UpdateSpec
+       UtilsSpec
+diff --git a/src/Outpaths.hs b/src/Outpaths.hs
+index 2a549fa..88b433f 100644
+--- a/src/Outpaths.hs
++++ b/src/Outpaths.hs
+@@ -10,6 +10,8 @@ module Outpaths
+     packageRebuilds,
+     numPackageRebuilds,
+     outpathReport,
++    parseResults,
++    lookupOutPathByRev,
+   )
+ where
+ 
+@@ -22,9 +24,6 @@ import qualified Git
+ import OurPrelude
+ import qualified System.Directory
+ import qualified System.Posix.Files as F
+-import Text.Parsec (parse)
+-import Text.Parser.Char
+-import Text.Parser.Combinators
+ import qualified Utils
+ 
+ outPathsExpr :: Text
+@@ -123,23 +122,15 @@ outPath = do
+   liftIO $ putStrLn "[outpaths] eval end"
+   pure result
+ 
+-data Outpath = Outpath
+-  { mayName :: Maybe Text,
+-    storePath :: Text
+-  }
+-  deriving (Eq, Ord, Show)
+-
++-- The updater compares the entire output column. Keeping its separators
++-- preserves output names, order and paths without parsing individual outputs.
+ data ResultLine = ResultLine
+-  { package :: Text,
+-    architecture :: Text,
+-    outpaths :: Vector Outpath
++  { package :: !Text,
++    architecture :: !Text,
++    outpaths :: !Text
+   }
+   deriving (Eq, Ord, Show)
+ 
+--- Example query result line:
+--- testInput :: Text
+--- testInput =
+---   "haskellPackages.amazonka-dynamodb-streams.x86_64-linux                        doc=/nix/store/m4rpsc9nx0qcflh9ni6qdlg6hbkwpicc-amazonka-dynamodb-streams-1.6.0-doc;/nix/store/rvd4zydr22a7j5kgnmg5x6695c7bgqbk-amazonka-dynamodb-streams-1.6.0\nhaskellPackages.agum.x86_64-darwin                                            doc=/nix/store/n526rc0pa5h0krdzsdni5agcpvcd3cb9-agum-2.7-doc;/nix/store/s59r75svbjm724q5iaprq4mln5k6wcr9-agum-2.7"
+ currentOutpathSet :: (MonadIO m) => ExceptT Text m (Set ResultLine)
+ currentOutpathSet = do
+   rev <- Git.headRev
+@@ -152,12 +143,10 @@ currentOutpathSet = do
+       let file = dir <> "/" <> T.unpack rev
+       liftIO $ T.writeFile file paths
+       pure paths
+-  parse parseResults "outpath" op & fmapL tshow & hoistEither
++  pure (parseResults op)
+ 
+ currentOutpathSetUncached :: (MonadIO m) => ExceptT Text m (Set ResultLine)
+-currentOutpathSetUncached = do
+-  op <- outPath
+-  parse parseResults "outpath" op & fmapL tshow & hoistEither
++currentOutpathSetUncached = parseResults <$> outPath
+ 
+ lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe Text)
+ lookupOutPathByRev rev = do
+@@ -166,44 +155,29 @@ lookupOutPathByRev rev = do
+   fileExists <- liftIO $ F.fileExist file
+   case fileExists of
+     False -> return Nothing
+-    True -> do
+-      paths <- liftIO $ readFile file
+-      return $ Just $ T.pack paths
++    -- Finish decoding in the process locale before running any rewrite.
++    True -> Just <$> liftIO (T.readFile file)
+ 
+ dummyOutpathSetBefore :: Text -> Set ResultLine
+-dummyOutpathSetBefore attrPath = S.singleton (ResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath")))
++dummyOutpathSetBefore attrPath = S.singleton (ResultLine attrPath "x86-64" "attrPath=fakepath")
+ 
+ dummyOutpathSetAfter :: Text -> Set ResultLine
+-dummyOutpathSetAfter attrPath = S.singleton (ResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath-edited")))
++dummyOutpathSetAfter attrPath = S.singleton (ResultLine attrPath "x86-64" "attrPath=fakepath-edited")
+ 
+-parseResults :: (CharParsing m) => m (Set ResultLine)
+-parseResults = S.fromList <$> parseResultLine `sepEndBy` newline
+-
+-parseResultLine :: (CharParsing m) => m ResultLine
+-parseResultLine =
+-  ResultLine
+-    <$> (T.dropWhileEnd (== '.') <$> parseAttrpath)
+-    <*> parseArchitecture
+-    <* spaces
+-    <*> parseOutpaths
+-
+-parseAttrpath :: (CharParsing m) => m Text
+-parseAttrpath = T.concat <$> many (try parseAttrpathPart)
+-
+-parseAttrpathPart :: (CharParsing m) => m Text
+-parseAttrpathPart = T.snoc <$> (T.pack <$> many (noneOf ". ")) <*> char '.'
+-
+-parseArchitecture :: (CharParsing m) => m Text
+-parseArchitecture = T.pack <$> many (noneOf " ")
+-
+-parseOutpaths :: (CharParsing m) => m (Vector Outpath)
+-parseOutpaths = V.fromList <$> (parseOutpath `sepBy1` char ';')
+-
+-parseOutpath :: (CharParsing m) => m Outpath
+-parseOutpath =
+-  Outpath
+-    <$> optional (try (T.pack <$> (many (noneOf "=\n") <* char '=')))
+-    <*> (T.pack <$> many (noneOf ";\n"))
++-- Match the existing nix-env parser even on irregular cache entries.
++-- Only a literal space ends the attribute. Padding can include other
++-- whitespace, and a final newline introduces an empty record.
++parseResults :: Text -> Set ResultLine
++parseResults = S.fromList . rows
++  where
++    rows input =
++      let (attr, padded) = T.break (== ' ') input
++          (prefix, arch) = T.breakOnEnd "." attr
++          (paths, rest) = T.break (== '\n') (T.stripStart padded)
++          row = ResultLine (T.dropWhileEnd (== '.') prefix) arch paths
++       in row : case T.uncons rest of
++            Nothing -> []
++            Just (_, more) -> rows more
+ 
+ packageRebuilds :: Set ResultLine -> Vector Text
+ packageRebuilds = S.toList >>> fmap package >>> sort >>> V.fromList >>> V.uniq
+diff --git a/test/OutpathsSpec.hs b/test/OutpathsSpec.hs
+new file mode 100644
+index 0000000..563b287
+--- /dev/null
++++ b/test/OutpathsSpec.hs
+@@ -0,0 +1,97 @@
++{-# LANGUAGE OverloadedStrings #-}
++
++module OutpathsSpec where
++
++import qualified Control.Exception as E
++import qualified Data.ByteString as BS
++import qualified Data.Set as S
++import qualified Data.Text as T
++import qualified Data.Text.Encoding as T
++import qualified Data.Vector as V
++import GHC.IO.Encoding (getLocaleEncoding, setLocaleEncoding)
++import qualified Outpaths
++import System.Environment (lookupEnv, setEnv, unsetEnv)
++import System.IO (TextEncoding, latin1, mkTextEncoding, utf8)
++import System.IO.Temp (withSystemTempDirectory)
++import Test.Hspec
++import qualified Utils
++
++rebuilds :: T.Text -> T.Text -> (Int, [T.Text])
++rebuilds baseline edited =
++  let diff = S.difference (Outpaths.parseResults baseline) (Outpaths.parseResults edited)
++   in (S.size diff, V.toList (Outpaths.packageRebuilds diff))
++
++withEnvVar :: String -> String -> IO a -> IO a
++withEnvVar key val action =
++  E.bracket
++    (lookupEnv key <* setEnv key val)
++    (\old -> maybe (unsetEnv key) (setEnv key) old)
++    (const action)
++
++withCachedBytes :: TextEncoding -> BS.ByteString -> IO a -> IO a
++withCachedBytes encoding bytes action =
++  withSystemTempDirectory "outpaths-cache-test" \dir ->
++    withEnvVar "CACHE_DIRECTORY" dir do
++      cacheDir <- Utils.outpathCacheDir
++      BS.writeFile (cacheDir <> "/deadbeef") bytes
++      E.bracket getLocaleEncoding setLocaleEncoding \_ -> do
++        setLocaleEncoding encoding
++        action
++
++main :: IO ()
++main = hspec spec
++
++spec :: Spec
++spec = do
++  describe "parseResults" do
++    let row = "foo.x86_64-linux  /nix/store/aaa"
++        line = row <> "\n"
++
++    it "ignores changes in column padding" do
++      rebuilds line "foo.x86_64-linux     /nix/store/aaa\n" `shouldBe` (0, [])
++
++    it "keeps output names, order and every path" do
++      let outputs = "foo.x86_64-linux  doc=/a;/b\n"
++      rebuilds outputs "foo.x86_64-linux  dev=/a;/b\n" `shouldBe` (1, ["foo"])
++      rebuilds outputs "foo.x86_64-linux  /b;doc=/a\n" `shouldBe` (1, ["foo"])
++      rebuilds outputs "foo.x86_64-linux  doc=/a;/c\n" `shouldBe` (1, ["foo"])
++
++    it "counts changed architectures separately and the package once" do
++      let table path = T.unlines ["a.b.x86_64-linux  " <> path, "a.b.aarch64-linux  " <> path]
++      rebuilds (table "/a") (table "/b") `shouldBe` (2, ["a.b"])
++
++    it "preserves the empty record at the end of the input" do
++      rebuilds line row `shouldBe` (1, [""])
++      rebuilds "" line `shouldBe` (0, [])
++      rebuilds line "" `shouldBe` (1, ["foo"])
++
++    it "keeps the package name empty for dotless attributes" do
++      rebuilds "tested /a" "tested /b" `shouldBe` (1, [""])
++
++    it "strips all dots before the architecture" do
++      rebuilds "foo..x86_64-linux  /nix/store/aaa\n" line `shouldBe` (0, [])
++
++    it "requires a literal space to end the attribute" do
++      rebuilds "foo.x86_64-linux\t/nix/store/aaa\n" line `shouldBe` (1, ["foo"])
++      rebuilds (line <> "\n") line `shouldBe` (1, [""])
++      rebuilds "bad\n\0=;\n" line `shouldBe` (1, [""])
++
++  describe "lookupOutPathByRev" do
++    let lookupCache = Outpaths.lookupOutPathByRev "deadbeef"
++        row = "préfix.x86_64-linux  /nix/store/aaa\n"
++        encoded = T.encodeUtf8 row
++
++    it "rejects invalid bytes in a UTF-8 locale" do
++      withCachedBytes utf8 (encoded <> BS.singleton 0xff) $
++        lookupCache `shouldThrow` anyIOException
++
++    it "rejects UTF-8 outside the ASCII range in the C locale" do
++      ascii <- mkTextEncoding "ASCII"
++      withCachedBytes ascii encoded $
++        lookupCache `shouldThrow` anyIOException
++
++    it "decodes non-ASCII cache entries using the locale encoding" do
++      withCachedBytes utf8 encoded $
++        lookupCache `shouldReturn` Just row
++      withCachedBytes latin1 "pr\233fix.x86_64-linux  /nix/store/aaa\n" $
++        lookupCache `shouldReturn` Just row
