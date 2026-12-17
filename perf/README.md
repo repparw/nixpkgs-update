@@ -2,6 +2,23 @@
 
 Run from the fork root on Linux with Nix, Git, Bash, GNU coreutils and Python 3. The baseline is the deployed source at `f13093b67123287498a19a0dff1798230efc6ea5`. A shallow checkout must contain that commit. Edit the candidate in the working tree and leave the baseline and test harness unchanged.
 
+## Run in a sandbox without Nix or GHC
+
+Use an x86_64 Linux sandbox with Python 3, Git, Bash, GNU command line tools, zstd or libzstd, and 6 GiB of free space. The sandbox must allow user and mount namespaces and HTTPS access to GitHub and cache.nixos.org. If a shallow clone lacks the baseline, fetch it from the fork with `git fetch --no-tags --depth=1 https://github.com/repparw/nixpkgs-update.git f13093b67123287498a19a0dff1798230efc6ea5`.
+
+The first command after `mktemp` checks the pinned Nix binary, namespaces and compiler plan. It downloads Nix and the locked Nixpkgs source. The next command installs GHC and its dependencies in the same private directory. A cold plan on x86_64 listed another 702 MiB of downloads. Reuse the directory for subsequent commands in this sandbox.
+
+```sh
+set -e
+state=$(mktemp -d)
+python3 perf/sandbox.py "$state" --plan
+python3 perf/sandbox.py "$state" ghc --version
+python3 perf/sandbox.py "$state" bash perf/run.sh > runs.jsonl
+python3 perf/summarize.py < runs.jsonl
+```
+
+Expect Nix 2.35.6, GHC 9.10.3 and 132 rows for the default replay. If setup fails, report the command and first error. The control file below can verify the summary code only. The private directory holds the entire toolchain and can be deleted after the run.
+
 ## Test a candidate
 
 ```sh
