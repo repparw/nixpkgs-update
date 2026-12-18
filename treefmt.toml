@@ -1,4 +1,5 @@
 [formatter.ormolu]
 command = "ormolu"
 includes = ["*.hs"]
+excludes = ["perf/**"]
 options = ["--mode", "inplace"]
