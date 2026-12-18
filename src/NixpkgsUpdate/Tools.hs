@@ -32,3 +32,6 @@ nixBuild = nix ++ "-build"
 
 nixShell :: String
 nixShell = nix ++ "-shell"
+
+nixInstantiate :: String
+nixInstantiate = nix ++ "-instantiate"

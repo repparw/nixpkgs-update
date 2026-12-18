@@ -1,18 +1,20 @@
 {-# LANGUAGE OverloadedStrings #-}
-import Control.Applicative (optional, many)
+
+import Control.Applicative (many, optional)
 import Control.Arrow ((>>>))
 import Data.List (sort)
 import Data.Set (Set)
-import Data.Text (Text)
-import Data.Vector (Vector)
 import qualified Data.Set as S
+import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
+import Data.Vector (Vector)
 import qualified Data.Vector as V
+import System.Environment (getArgs)
 import Text.Parsec (parse)
 import Text.Parser.Char
 import Text.Parser.Combinators
-import System.Environment (getArgs)
+
 data Outpath = Outpath
   { mayName :: Maybe Text,
     storePath :: Text
@@ -62,23 +64,24 @@ numPackageRebuilds :: Set ResultLine -> Int
 numPackageRebuilds diff = V.length $ packageRebuilds diff
 
 readSet p = do
-    txt <- T.readFile p
-    either (fail . show) pure (parse (parseResults <* eof) p txt)
+  txt <- T.readFile p
+  either (fail . show) pure (parse (parseResults <* eof) p txt)
+
 main = do
-    [a,b] <- getArgs
-    old <- readSet a
-    new <- readSet b
-    let opDiff = S.difference old new
-    print (S.size old,S.size new,S.size opDiff,numPackageRebuilds opDiff)
-    print (packageRebuilds opDiff)
-    let base :: String
-        base =
-            if numPackageRebuilds opDiff <= 500
-              then
-                let rebuilds = V.toList $ packageRebuilds opDiff
-                 in if any (T.isInfixOf "nixosTests.simple-container") rebuilds
-                      || any (T.isInfixOf "nixosTests.simple-vm") rebuilds
-                      then "staging-nixos"
-                      else "master"
-              else "staging"
-    putStrLn base
+  [a, b] <- getArgs
+  old <- readSet a
+  new <- readSet b
+  let opDiff = S.difference old new
+  print (S.size old, S.size new, S.size opDiff, numPackageRebuilds opDiff)
+  print (packageRebuilds opDiff)
+  let base :: String
+      base =
+        if numPackageRebuilds opDiff <= 500
+          then
+            let rebuilds = V.toList $ packageRebuilds opDiff
+             in if any (T.isInfixOf "nixosTests.simple-container") rebuilds
+                  || any (T.isInfixOf "nixosTests.simple-vm") rebuilds
+                  then "staging-nixos"
+                  else "master"
+          else "staging"
+  putStrLn base

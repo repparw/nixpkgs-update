@@ -8,10 +8,13 @@
 {-# OPTIONS_GHC -fno-warn-type-defaults #-}
 
 module Update
-  ( addPatched,
+  ( BuildOutpathsOrder (..),
+    addPatched,
     assertNotUpdatedOn,
     cveAll,
     cveReport,
+    decideBuildOutpathsOrder,
+    experimentalBuildBeforeOutpathsEnvVar,
     prMessage,
     sourceGithubAll,
     updatePackage,
@@ -39,7 +42,8 @@ import OurPrelude
 import qualified Outpaths
 import qualified Rewrite
 import qualified Skiplist
-import System.Directory (doesDirectoryExist, withCurrentDirectory)
+import System.Directory (doesDirectoryExist, getCurrentDirectory, withCurrentDirectory)
+import System.Environment (lookupEnv)
 import System.Posix.Directory (createDirectory)
 import Utils
   ( Boundary (..),
@@ -199,6 +203,32 @@ checkExistingUpdate log updateEnv existingCommitMsg attrPath = do
   -- if this run updates the package to a newer version.
   GH.checkExistingUpdatePR updateEnv attrPath
 
+data BuildOutpathsOrder
+  = OutpathsThenBuild
+  | BuildThenOutpaths
+  deriving (Eq, Show)
+
+experimentalBuildBeforeOutpathsEnvVar :: String
+experimentalBuildBeforeOutpathsEnvVar = "NIXPKGS_UPDATE_EXPERIMENTAL_BUILD_BEFORE_OUTPATHS"
+
+experimentalBuildBeforeOutpathsEnabled :: IO Bool
+experimentalBuildBeforeOutpathsEnabled =
+  (== Just "1") <$> lookupEnv experimentalBuildBeforeOutpathsEnvVar
+
+decideBuildOutpathsOrder ::
+  Bool ->
+  Bool ->
+  Text ->
+  Maybe Bool ->
+  BuildOutpathsOrder
+decideBuildOutpathsOrder experimentalOptIn calcOutpaths derivationContents precheckChanged
+  | experimentalOptIn
+      && calcOutpaths
+      && not (Skiplist.isPythonDerivation derivationContents)
+      && precheckChanged == Just True =
+      BuildThenOutpaths
+  | otherwise = OutpathsThenBuild
+
 updateAttrPath ::
   (Text -> IO ()) ->
   Text ->
@@ -324,17 +354,50 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       assertNotUpdatedOn updateEnv' rewrittenFile "staging-nixos"
 
     --
-    -- Outpaths
-    -- this sections is very slow
-    editedOutpathSet <- if calcOutpaths then Outpaths.currentOutpathSetUncached else return $ Outpaths.dummyOutpathSetAfter attrPath
-    let opDiff = S.difference mergeBaseOutpathSet editedOutpathSet
-    let numPRebuilds = Outpaths.numPackageRebuilds opDiff
-    whenBatch updateEnv do
-      Skiplist.python numPRebuilds derivationContents
-    when (numPRebuilds == 0) (throwE "Update edits cause no rebuilds.")
-    -- end outpaths section
+    -- Outpaths and build
+    -- Default behavior is unchanged (OutpathsThenBuild): full-tree edited
+    -- outpath evaluation runs before Nix.build so evaluation errors always take
+    -- precedence over build failures (both-fail).
+    --
+    -- Experimental fork-only opt-in (NIXPKGS_UPDATE_EXPERIMENTAL_BUILD_BEFORE_OUTPATHS=1):
+    -- for non-Python packages whose single-attribute outpath changed from
+    -- mergeBaseOutpathSet, run Nix.build before full-tree Outpaths evaluation.
+    -- Because a single-attribute precheck cannot detect unrelated full-tree
+    -- evaluation errors in other attributes, this opt-in changes both-fail
+    -- error precedence and is isolated for offline measurement only.
+    experimentalOptIn <- liftIO experimentalBuildBeforeOutpathsEnabled
+    precheckChanged <-
+      if experimentalOptIn && calcOutpaths && not (Skiplist.isPythonDerivation derivationContents)
+        then do
+          outpathFile <- Outpaths.writeOutpathsNix
+          currentDir <- liftIO getCurrentDirectory
+          evalResult <- lift $ runExceptT $ Nix.getAttrPathOutpaths outpathFile currentDir attrPath
+          return $ case evalResult of
+            Right evalLines -> Outpaths.attrPathOutpathsChanged attrPath mergeBaseOutpathSet evalLines
+            Left _ -> Nothing
+        else return Nothing
 
-    Nix.build attrPath
+    let evaluateEditedOutpaths = do
+          editedOutpathSet <-
+            if calcOutpaths
+              then Outpaths.currentOutpathSetUncached
+              else return $ Outpaths.dummyOutpathSetAfter attrPath
+          let opDiff' = S.difference mergeBaseOutpathSet editedOutpathSet
+          let numPRebuilds = Outpaths.numPackageRebuilds opDiff'
+          whenBatch updateEnv do
+            Skiplist.python numPRebuilds derivationContents
+          when (numPRebuilds == 0) (throwE "Update edits cause no rebuilds.")
+          return opDiff'
+
+    opDiff <-
+      case decideBuildOutpathsOrder experimentalOptIn calcOutpaths derivationContents precheckChanged of
+        BuildThenOutpaths -> do
+          Nix.build attrPath
+          evaluateEditedOutpaths
+        OutpathsThenBuild -> do
+          opDiff' <- evaluateEditedOutpaths
+          Nix.build attrPath
+          return opDiff'
 
     --
     -- Publish the result

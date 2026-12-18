@@ -7,6 +7,7 @@ module Skiplist
     content,
     attrPath,
     checkResult,
+    isPythonDerivation,
     python,
     skipOutpathCalc,
   )
@@ -269,6 +270,10 @@ infixOf part reason = ((part `T.isInfixOf`), reason)
 eq :: Text -> Text -> (Text -> Bool, Text)
 eq part reason = ((part ==), reason)
 
+isPythonDerivation :: Text -> Bool
+isPythonDerivation derivationContents =
+  "buildPythonPackage" `T.isInfixOf` derivationContents
+
 python :: (Monad m) => Int -> Text -> ExceptT Text m ()
 python numPackageRebuilds derivationContents =
   tryAssert
@@ -279,5 +284,5 @@ python numPackageRebuilds derivationContents =
     )
     (not isPython || numPackageRebuilds <= maxPackageRebuild)
   where
-    isPython = "buildPythonPackage" `T.isInfixOf` derivationContents
+    isPython = isPythonDerivation derivationContents
     maxPackageRebuild = 100
