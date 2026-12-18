@@ -173,7 +173,6 @@ test-suite spec
   other-modules:
       CheckSpec
       DoctestSpec
-      NixpkgsReviewSpec
       ProcessSpec
       UpdateSpec
       UtilsSpec

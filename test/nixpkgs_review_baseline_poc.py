@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Isolated proof of concept and failing counterexample for nixpkgs-review baseline caching.
+"""Research-only synthetic counterexample and reference model for nixpkgs-review baseline caching.
+
+NOTE: This script is a synthetic research model only and does NOT establish worker-path
+savings. Pinned `nixpkgs-review 4.0.0` exposes no CLI interface to consume a cached
+baseline evaluation. A native cache interface must first be validated in `nixpkgs-review`
+itself (covering revision invalidation on resolved `branch_rev` and inventory invalidation
+across evaluation options, tool versions, schema, and integrity checks) before revisiting
+`nixpkgs-update` integration.
 
 Uses a tiny synthetic 4-package Git repository (no full-tree Nixpkgs evaluations) to:
 1. Reproduce the failing counterexample showing why caching on `mergeBase` or
    approximating review with `--package` (`-p`) breaks `nixpkgs-review rev` 4.0.0 parity.
-2. Demonstrate an isolated proof of concept keyed on the actual baseline commit
-   (`branch_rev = fetch_refs(remote, branch)`), normalized eval options, and tool identity,
-   with atomic writes, integrity checks, corrupt-entry fallback, changed-settings invalidation,
-   and concurrent writers.
+2. Model the invalidation contract required for a future native `nixpkgs-review` baseline
+   cache keyed on the resolved baseline commit (`branch_rev = fetch_refs(remote, branch)`),
+   normalized eval options, and tool identity, with atomic writes, integrity checks,
+   corrupt-entry fallback, changed-settings invalidation, and concurrent writers.
 """
 from __future__ import annotations
 

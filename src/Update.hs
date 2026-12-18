@@ -356,7 +356,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
                       then "staging-nixos"
                       else "master"
               else "staging"
-    publishPackage log mergeBase updateEnv' oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
+    publishPackage log updateEnv' oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
 
   case successOrFailure of
     Left failure -> do
@@ -366,7 +366,6 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
 publishPackage ::
   (Text -> IO ()) ->
-  Text ->
   UpdateEnv ->
   Text ->
   Text ->
@@ -377,7 +376,7 @@ publishPackage ::
   [Text] ->
   Bool ->
   ExceptT Text IO ()
-publishPackage log mergeBase updateEnv oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs branchExists = do
+publishPackage log updateEnv oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs branchExists = do
   cacheTestInstructions <- doCache log updateEnv result
   resultCheckReport <-
     case Skiplist.checkResult (packageName updateEnv) of
@@ -395,7 +394,7 @@ publishPackage log mergeBase updateEnv oldSrcUrl newSrcUrl attrPath result opRep
   commitRev <- Git.headRev
   nixpkgsReviewMsg <-
     if prBase /= "staging" && (runNixpkgsReview . options $ updateEnv)
-      then liftIO $ NixpkgsReview.runReport log mergeBase commitRev $ nixpkgsReviewOptions . options $ updateEnv
+      then liftIO $ NixpkgsReview.runReport log commitRev $ nixpkgsReviewOptions . options $ updateEnv
       else return ""
   -- Try to push it three times
   -- (these pushes use --force, so it doesn't matter if branchExists is True)
