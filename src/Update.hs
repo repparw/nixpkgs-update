@@ -8,10 +8,14 @@
 {-# OPTIONS_GHC -fno-warn-type-defaults #-}
 
 module Update
-  ( addPatched,
+  ( PostRewriteMetadata (..),
+    PreRewriteMetadata (..),
+    addPatched,
     assertNotUpdatedOn,
     cveAll,
     cveReport,
+    fetchPostRewriteMetadata,
+    fetchPreRewriteMetadata,
     prMessage,
     sourceGithubAll,
     updatePackage,
@@ -199,6 +203,52 @@ checkExistingUpdate log updateEnv existingCommitMsg attrPath = do
   -- if this run updates the package to a newer version.
   GH.checkExistingUpdatePR updateEnv attrPath
 
+data PreRewriteMetadata = PreRewriteMetadata
+  { preOldHash :: Text,
+    preOldSrcUrl :: Text,
+    preOldRev :: Text,
+    preOldVerMay :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+fetchPreRewriteMetadata ::
+  (Monad m) =>
+  Bool ->
+  m Text ->
+  m Text ->
+  m Text ->
+  m (Maybe Text) ->
+  m PreRewriteMetadata
+fetchPreRewriteMetadata hasUpdateScript getHashAction getSrcUrlAction getRevAction getVerAction = do
+  oldHash <- if hasUpdateScript then pure "" else getHashAction
+  oldSrcUrl <- getSrcUrlAction
+  oldRev <- if hasUpdateScript then pure "" else getRevAction
+  oldVerMay <- getVerAction
+  pure $ PreRewriteMetadata oldHash oldSrcUrl oldRev oldVerMay
+
+data PostRewriteMetadata = PostRewriteMetadata
+  { postNewSrcUrl :: Text,
+    postNewHash :: Text,
+    postNewRev :: Text,
+    postNewVerMay :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+fetchPostRewriteMetadata ::
+  (Monad m) =>
+  Bool ->
+  m Text ->
+  m Text ->
+  m Text ->
+  m (Maybe Text) ->
+  m PostRewriteMetadata
+fetchPostRewriteMetadata hasUpdateScript getSrcUrlAction getHashAction getRevAction getVerAction = do
+  newSrcUrl <- getSrcUrlAction
+  newHash <- if hasUpdateScript then pure "" else getHashAction
+  newRev <- if hasUpdateScript then pure "" else getRevAction
+  newVerMay <- getVerAction
+  pure $ PostRewriteMetadata newSrcUrl newHash newRev newVerMay
+
 updateAttrPath ::
   (Text -> IO ()) ->
   Text ->
@@ -244,10 +294,13 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     -- Get the original values for diffing purposes
     derivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    oldHash <- Nix.getHash attrPath <|> pure ""
-    oldSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    oldRev <- Nix.getAttrString "rev" attrPath <|> pure ""
-    oldVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
+    PreRewriteMetadata oldHash oldSrcUrl oldRev oldVerMay <-
+      fetchPreRewriteMetadata
+        hasUpdateScript
+        (Nix.getHash attrPath <|> pure "")
+        (Nix.getSrcUrl attrPath <|> pure "")
+        (Nix.getAttrString "rev" attrPath <|> pure "")
+        (rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath))
 
     tryAssert
       "The derivation has no 'version' attribute, so do not know how to figure out the version while doing an updateScript update"
@@ -272,10 +325,13 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       (diffAfterRewrites /= T.empty)
     lift . log $ "Diff after rewrites:\n" <> diffAfterRewrites
     updatedDerivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    newSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    newHash <- Nix.getHash attrPath <|> pure ""
-    newRev <- Nix.getAttrString "rev" attrPath <|> pure ""
-    newVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
+    PostRewriteMetadata newSrcUrl newHash newRev newVerMay <-
+      fetchPostRewriteMetadata
+        hasUpdateScript
+        (Nix.getSrcUrl attrPath <|> pure "")
+        (Nix.getHash attrPath <|> pure "")
+        (Nix.getAttrString "rev" attrPath <|> pure "")
+        (rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath))
 
     tryAssert
       "The derivation has no 'version' attribute, so do not know how to figure out the version while doing an updateScript update"
