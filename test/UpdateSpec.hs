@@ -58,7 +58,7 @@ spec = do
           }
       calls `shouldBe` ["oldHash", "oldSrcUrl", "oldRev", "oldVer"]
 
-    it "skips newSrcUrl, newHash, and newRev post-rewrite while retaining newVerMay when hasUpdateScript is True" do
+    it "skips newHash and newRev post-rewrite while retaining newSrcUrl and newVerMay when hasUpdateScript is True" do
       let (meta, calls) =
             runWriter $
               Update.fetchPostRewriteMetadata
@@ -69,12 +69,12 @@ spec = do
                 (record "newVer" (Just "2.0"))
       meta
         `shouldBe` Update.PostRewriteMetadata
-          { Update.postNewSrcUrl = Nothing,
+          { Update.postNewSrcUrl = "https://github.com/example/repo/archive/v2.0.tar.gz",
             Update.postNewHash = "",
             Update.postNewRev = "",
             Update.postNewVerMay = Just "2.0"
           }
-      calls `shouldBe` ["newVer"]
+      calls `shouldBe` ["newSrcUrl", "newVer"]
 
     it "evaluates all post-rewrite metadata in order when hasUpdateScript is False" do
       let (meta, calls) =
@@ -87,37 +87,12 @@ spec = do
                 (record "newVer" (Just "2.0"))
       meta
         `shouldBe` Update.PostRewriteMetadata
-          { Update.postNewSrcUrl = Just "https://github.com/example/repo/archive/v2.0.tar.gz",
+          { Update.postNewSrcUrl = "https://github.com/example/repo/archive/v2.0.tar.gz",
             Update.postNewHash = "sha256-new",
             Update.postNewRev = "v2.0",
             Update.postNewVerMay = Just "2.0"
           }
       calls `shouldBe` ["newSrcUrl", "newHash", "newRev", "newVer"]
-
-    it "resolves deferred newSrcUrl on publish when postNewSrcUrl is Nothing" do
-      let (resolved, calls) =
-            runWriter $
-              Update.resolvePublishSrcUrl
-                Nothing
-                (record "deferredNewSrcUrl" "https://github.com/example/repo/archive/v2.0.tar.gz")
-      resolved `shouldBe` "https://github.com/example/repo/archive/v2.0.tar.gz"
-      calls `shouldBe` ["deferredNewSrcUrl"]
-
-    it "reuses precomputed newSrcUrl on publish without re-evaluating when Just (including empty)" do
-      let (resolvedNonEmpty, callsNonEmpty) =
-            runWriter $
-              Update.resolvePublishSrcUrl
-                (Just "https://github.com/example/repo/archive/v2.0.tar.gz")
-                (record "deferredNewSrcUrl" "should-not-run")
-      let (resolvedEmpty, callsEmpty) =
-            runWriter $
-              Update.resolvePublishSrcUrl
-                (Just "")
-                (record "deferredNewSrcUrl" "should-not-run")
-      resolvedNonEmpty `shouldBe` "https://github.com/example/repo/archive/v2.0.tar.gz"
-      callsNonEmpty `shouldBe` []
-      resolvedEmpty `shouldBe` ""
-      callsEmpty `shouldBe` []
 
   describe "PR message" do
     -- Common mock options

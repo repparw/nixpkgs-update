@@ -17,7 +17,6 @@ module Update
     fetchPostRewriteMetadata,
     fetchPreRewriteMetadata,
     prMessage,
-    resolvePublishSrcUrl,
     sourceGithubAll,
     updatePackage,
   )
@@ -228,7 +227,7 @@ fetchPreRewriteMetadata hasUpdateScript getHashAction getSrcUrlAction getRevActi
   pure $ PreRewriteMetadata oldHash oldSrcUrl oldRev oldVerMay
 
 data PostRewriteMetadata = PostRewriteMetadata
-  { postNewSrcUrl :: Maybe Text,
+  { postNewSrcUrl :: Text,
     postNewHash :: Text,
     postNewRev :: Text,
     postNewVerMay :: Maybe Text
@@ -244,15 +243,11 @@ fetchPostRewriteMetadata ::
   m (Maybe Text) ->
   m PostRewriteMetadata
 fetchPostRewriteMetadata hasUpdateScript getSrcUrlAction getHashAction getRevAction getVerAction = do
-  newSrcUrlMay <- if hasUpdateScript then pure Nothing else Just <$> getSrcUrlAction
+  newSrcUrl <- getSrcUrlAction
   newHash <- if hasUpdateScript then pure "" else getHashAction
   newRev <- if hasUpdateScript then pure "" else getRevAction
   newVerMay <- getVerAction
-  pure $ PostRewriteMetadata newSrcUrlMay newHash newRev newVerMay
-
-resolvePublishSrcUrl :: (Monad m) => Maybe Text -> m Text -> m Text
-resolvePublishSrcUrl (Just url) _ = pure url
-resolvePublishSrcUrl Nothing getSrcUrlAction = getSrcUrlAction
+  pure $ PostRewriteMetadata newSrcUrl newHash newRev newVerMay
 
 updateAttrPath ::
   (Text -> IO ()) ->
@@ -330,7 +325,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       (diffAfterRewrites /= T.empty)
     lift . log $ "Diff after rewrites:\n" <> diffAfterRewrites
     updatedDerivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    PostRewriteMetadata newSrcUrlMay newHash newRev newVerMay <-
+    PostRewriteMetadata newSrcUrl newHash newRev newVerMay <-
       fetchPostRewriteMetadata
         hasUpdateScript
         (Nix.getSrcUrl attrPath <|> pure "")
@@ -344,7 +339,6 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     -- Sanity checks to make sure the PR is worth opening
     unless hasUpdateScript do
-      let newSrcUrl = fromMaybe "" newSrcUrlMay
       when (derivationContents == updatedDerivationContents) $ throwE "No rewrites performed on derivation."
       when (oldSrcUrl /= "" && oldSrcUrl == newSrcUrl) $ throwE "Source url did not change. "
       when (oldHash /= "" && oldHash == newHash) $ throwE "Hashes equal; no update necessary"
@@ -418,7 +412,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
                       then "staging-nixos"
                       else "master"
               else "staging"
-    publishPackage log updateEnv' oldSrcUrl newSrcUrlMay attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
+    publishPackage log updateEnv' oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
 
   case successOrFailure of
     Left failure -> do
@@ -430,7 +424,7 @@ publishPackage ::
   (Text -> IO ()) ->
   UpdateEnv ->
   Text ->
-  Maybe Text ->
+  Text ->
   Text ->
   Text ->
   Text ->
@@ -438,7 +432,7 @@ publishPackage ::
   [Text] ->
   Bool ->
   ExceptT Text IO ()
-publishPackage log updateEnv oldSrcUrl newSrcUrlMay attrPath result opReport prBase rewriteMsgs branchExists = do
+publishPackage log updateEnv oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs branchExists = do
   cacheTestInstructions <- doCache log updateEnv result
   resultCheckReport <-
     case Skiplist.checkResult (packageName updateEnv) of
@@ -448,7 +442,6 @@ publishPackage log updateEnv oldSrcUrl newSrcUrlMay attrPath result opReport prB
   metaHomepage <- Nix.getHomepage attrPath <|> return T.empty
   metaChangelog <- Nix.getChangelog attrPath <|> return T.empty
   cveRep <- liftIO $ cveReport updateEnv
-  newSrcUrl <- resolvePublishSrcUrl newSrcUrlMay (Nix.getSrcUrl attrPath <|> pure "")
   releaseUrl <- GH.releaseUrl updateEnv newSrcUrl <|> return ""
   compareUrl <- GH.compareUrl oldSrcUrl newSrcUrl <|> return ""
   maintainers <- Nix.getMaintainers attrPath
