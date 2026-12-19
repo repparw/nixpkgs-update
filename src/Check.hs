@@ -6,6 +6,7 @@
 module Check
   ( result,
     -- exposed for testing:
+    foundVersionInOutputs,
     hasVersion,
     versionWithoutPath,
   )
@@ -105,7 +106,7 @@ foundVersionInOutputs expectedVersion resultPath =
       ( do
           let regex = versionWithoutPath resultPath expectedVersion
           (exitCode, _) <-
-            proc "grep" ["-rP", regex, resultPath]
+            proc "grep" ["-rqP", regex, resultPath]
               & ourReadProcessInterleaved
           case exitCode of
             ExitSuccess ->
