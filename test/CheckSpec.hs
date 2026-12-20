@@ -3,12 +3,13 @@
 module CheckSpec where
 
 import qualified Check
+import Control.Exception (bracket_)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (createSymbolicLink)
+import System.Posix.Files (createSymbolicLink, nullFileMode, ownerModes, setFileMode)
 import Test.Hspec
 
 main :: IO ()
@@ -76,3 +77,15 @@ spec = do
         writeFile (resultPath </> "bin" </> "version.txt") "geeqie 2.0.1\n"
         resWithVersion <- Check.foundVersionInOutputs "2.0.1" resultPath
         resWithVersion `shouldBe` Just ("- found 2.0.1 with grep in " <> T.pack resultPath <> "\n")
+
+    it "returns Nothing when a matching tree also contains a read error" do
+      withSystemTempDirectory "check-spec" \tmpDir -> do
+        writeFile (tmpDir </> "match.txt") "release 2.0.1\n"
+        let unreadableDir = tmpDir </> "unreadable"
+        createDirectoryIfMissing True unreadableDir
+        bracket_
+          (setFileMode unreadableDir nullFileMode)
+          (setFileMode unreadableDir ownerModes)
+          do
+            res <- Check.foundVersionInOutputs "2.0.1" tmpDir
+            res `shouldBe` Nothing

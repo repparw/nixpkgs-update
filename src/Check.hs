@@ -105,9 +105,13 @@ foundVersionInOutputs expectedVersion resultPath =
     <$> runExceptT
       ( do
           let regex = versionWithoutPath resultPath expectedVersion
-          (exitCode, _) <-
-            proc "grep" ["-rqP", regex, resultPath]
-              & ourReadProcessInterleaved
+          exitCode <-
+            proc "grep" ["-rP", regex, resultPath]
+              & setStdin nullStream
+              & setStdout nullStream
+              & setStderr nullStream
+              & runProcess
+              & tryIOTextET
           case exitCode of
             ExitSuccess ->
               return $
