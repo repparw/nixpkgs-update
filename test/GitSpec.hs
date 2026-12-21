@@ -2,12 +2,14 @@
 
 module GitSpec where
 
+import Control.Exception (bracket_)
 import qualified Data.Text as T
 import Git (findAutoUpdateBranchMessage)
 import qualified NixpkgsUpdate.Tools as Tools
 import OurPrelude
 import System.Directory (withCurrentDirectory)
 import System.IO.Temp (withSystemTempDirectory)
+import qualified System.Posix.Env as Env
 import Test.Hspec
 import Utils (branchPrefix)
 
@@ -75,10 +77,17 @@ setupTestRepo = do
   git_ ["update-ref", "refs/remotes/upstream/auto-update/only-upstream", T.unpack cOtherRemote]
 
 withTestRepo :: (FilePath -> IO ()) -> IO ()
-withTestRepo action =
-  withSystemTempDirectory "nixpkgs-update-git-spec" \tmpDir -> do
-    withCurrentDirectory tmpDir setupTestRepo
-    action tmpDir
+withTestRepo action = do
+  -- Git hooks can point even a temporary directory at the caller's repository.
+  output <- readProcessStdout_ (proc Tools.git ["rev-parse", "--local-env-vars"])
+  let names = lines $ T.unpack $ bytestringToText output
+  inherited <- filter ((`elem` names) . fst) <$> Env.getEnvironment
+  bracket_
+    (mapM_ (Env.unsetEnv . fst) inherited)
+    (forM_ inherited \(name, value) -> Env.setEnv name value True)
+    $ withSystemTempDirectory "nixpkgs-update-git-spec" \tmpDir -> do
+      withCurrentDirectory tmpDir setupTestRepo
+      action tmpDir
 
 lookupCases :: [(String, Text, Maybe Text)]
 lookupCases =
