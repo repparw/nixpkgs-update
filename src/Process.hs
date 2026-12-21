@@ -15,6 +15,7 @@ import Prelude hiding (read)
 data Process m a where
   Read :: TP.ProcessConfig stdin stdout stderr -> Process m (ExitCode, BSL.ByteString, BSL.ByteString)
   ReadInterleaved :: TP.ProcessConfig stdin stdout stderr -> Process m (ExitCode, BSL.ByteString)
+  RunSilent :: TP.ProcessConfig stdin stdout stderr -> Process m ExitCode
 
 makeSem ''Process
 
@@ -47,6 +48,13 @@ runIO =
   interpret $ \case
     Read config -> embed (TP.readProcess config)
     ReadInterleaved config -> embed (TP.readProcessInterleaved config)
+    RunSilent config ->
+      embed $
+        TP.runProcess $
+          TP.setStdin TP.nullStream $
+            TP.setStdout TP.nullStream $
+              TP.setStderr TP.nullStream $
+                config
 
 runPure ::
   [(ExitCode, BSL.ByteString, BSL.ByteString)] ->
@@ -60,3 +68,6 @@ runPure outputList =
       ReadInterleaved _config -> do
         (exitCode, out, err) <- fromMaybe (ExitSuccess, "", "") <$> input
         return (exitCode, out <> err)
+      RunSilent _config -> do
+        (exitCode, _, _) <- fromMaybe (ExitSuccess, "", "") <$> input
+        return exitCode

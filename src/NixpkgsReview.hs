@@ -40,8 +40,8 @@ run cache commit nprOptions =
         void $
           ourReadProcessInterleavedSem $
             proc "rm" ["-rf", revDir cache commit]
-        (exitCode, _nixpkgsReviewOutput) <-
-          ourReadProcessInterleavedSem $
+        exitCode <-
+          P.runSilent $
             proc Tools.timeout $
               [ T.unpack timeout,
                 Tools.nixpkgsReview,
