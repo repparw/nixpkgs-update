@@ -47,83 +47,69 @@ baselineFindAutoUpdateBranchMessage pName = runExceptT $ do
     lookup ("origin/" <> branchPrefix <> pName) remoteBranches
       & fmap (T.drop 1)
 
-withTestRepo :: IO a -> IO a
+setupTestRepo :: IO ()
+setupTestRepo = do
+  git_ ["init", "-q"]
+  tree <- gitOut ["write-tree"]
+
+  cFoo <- mkCommit tree "foo: 1.0 -> 2.0"
+  cDirSub <- mkCommit tree "dir/sub: 1.0 -> 2.0"
+  cEmpty <- mkCommit tree ""
+  cSpaces <- mkCommit tree "  leading and trailing spaces  "
+  cMulti <- mkCommit tree "multi: 1.0 -> 2.0\n\nDetailed body line"
+  cUtf8 <- mkCommit tree "utf8: 1.0 -> 2.0 — café"
+  cLocalCollision <- mkCommit tree "local-collision: 1.0 -> 2.0"
+  cTarget <- mkCommit tree "target: 1.0 -> 2.0"
+  cOtherRemote <- mkCommit tree "other: 1.0 -> 2.0"
+
+  git_ ["update-ref", "refs/remotes/origin/auto-update/foo", T.unpack cFoo]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/dir/sub", T.unpack cDirSub]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/empty-subject", T.unpack cEmpty]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/spaced-subject", T.unpack cSpaces]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/multiline", T.unpack cMulti]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/utf8", T.unpack cUtf8]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/local-collision", T.unpack cLocalCollision]
+  git_ ["update-ref", "refs/heads/origin/auto-update/local-collision", T.unpack cLocalCollision]
+  git_ ["update-ref", "refs/remotes/origin/auto-update/target", T.unpack cTarget]
+  git_ ["symbolic-ref", "refs/remotes/origin/auto-update/sym", "refs/remotes/origin/auto-update/target"]
+  git_ ["update-ref", "refs/remotes/upstream/auto-update/only-upstream", T.unpack cOtherRemote]
+
+withTestRepo :: (FilePath -> IO ()) -> IO ()
 withTestRepo action =
-  withSystemTempDirectory "nixpkgs-update-git-spec" \tmpDir ->
-    withCurrentDirectory tmpDir $ do
-      git_ ["init", "-q"]
-      tree <- gitOut ["write-tree"]
+  withSystemTempDirectory "nixpkgs-update-git-spec" \tmpDir -> do
+    withCurrentDirectory tmpDir setupTestRepo
+    action tmpDir
 
-      cFoo <- mkCommit tree "foo: 1.0 -> 2.0"
-      cDirSub <- mkCommit tree "dir/sub: 1.0 -> 2.0"
-      cEmpty <- mkCommit tree ""
-      cSpaces <- mkCommit tree "  leading and trailing spaces  "
-      cMulti <- mkCommit tree "multi: 1.0 -> 2.0\n\nDetailed body line"
-      cUtf8 <- mkCommit tree "utf8: 1.0 -> 2.0 — café"
-      cLocalCollision <- mkCommit tree "local-collision: 1.0 -> 2.0"
-      cTarget <- mkCommit tree "target: 1.0 -> 2.0"
-      cOtherRemote <- mkCommit tree "other: 1.0 -> 2.0"
-
-      git_ ["update-ref", "refs/remotes/origin/auto-update/foo", T.unpack cFoo]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/dir/sub", T.unpack cDirSub]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/empty-subject", T.unpack cEmpty]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/spaced-subject", T.unpack cSpaces]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/multiline", T.unpack cMulti]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/utf8", T.unpack cUtf8]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/local-collision", T.unpack cLocalCollision]
-      git_ ["update-ref", "refs/heads/origin/auto-update/local-collision", T.unpack cLocalCollision]
-      git_ ["update-ref", "refs/remotes/origin/auto-update/target", T.unpack cTarget]
-      git_ ["symbolic-ref", "refs/remotes/origin/auto-update/sym", "refs/remotes/origin/auto-update/target"]
-      git_ ["update-ref", "refs/remotes/upstream/auto-update/only-upstream", T.unpack cOtherRemote]
-
-      action
+lookupCases :: [(String, Text, Maybe Text)]
+lookupCases =
+  [ ("exact remote auto-update branch", "foo", Just "foo: 1.0 -> 2.0"),
+    ("missing branch", "missing", Nothing),
+    ("non-origin remote branch", "only-upstream", Nothing),
+    ("prefix collision when only nested branch exists", "dir", Nothing),
+    ("nested branch exact match", "dir/sub", Just "dir/sub: 1.0 -> 2.0"),
+    ("glob wildcard '*'", "*", Nothing),
+    ("glob wildcard '?'", "fo?", Nothing),
+    ("glob character class '[...]'", "fo[o]", Nothing),
+    ("empty refname", "", Nothing),
+    ("invalid refname with '..'", "a..b", Nothing),
+    ("path traversal refname", "../master", Nothing),
+    ("flag-like refname", "-flag", Nothing),
+    ("local branch short-name collision", "local-collision", Nothing),
+    ("empty commit subject", "empty-subject", Just ""),
+    ("leading and trailing whitespace in commit subject", "spaced-subject", Just "  leading and trailing spaces"),
+    ("multi-line commit message", "multiline", Just "multi: 1.0 -> 2.0"),
+    ("UTF-8 commit subject", "utf8", Just "utf8: 1.0 -> 2.0 — café"),
+    ("symbolic ref", "sym", Just "target: 1.0 -> 2.0")
+  ]
 
 spec :: Spec
 spec =
-  around_ withTestRepo $
+  aroundAll withTestRepo $
     describe "findAutoUpdateBranchMessage" do
-      let expectParity pName expected = do
+      forM_ lookupCases \(label, pName, expected) ->
+        it label \tmpDir ->
+          withCurrentDirectory tmpDir do
             actual <- runExceptT (findAutoUpdateBranchMessage pName)
             baseline <- baselineFindAutoUpdateBranchMessage pName
             actual `shouldBe` Right expected
             actual `shouldBe` baseline
-
-      it "returns the commit subject for an exact remote auto-update branch" do
-        expectParity "foo" (Just "foo: 1.0 -> 2.0")
-
-      it "returns Nothing when no matching branch exists" do
-        expectParity "missing" Nothing
-        expectParity "only-upstream" Nothing
-
-      it "returns Nothing on prefix collisions when only a nested branch exists" do
-        expectParity "dir" Nothing
-        expectParity "dir/sub" (Just "dir/sub: 1.0 -> 2.0")
-
-      it "returns Nothing for glob metacharacters" do
-        expectParity "*" Nothing
-        expectParity "fo?" Nothing
-        expectParity "fo[o]" Nothing
-
-      it "returns Nothing for empty or invalid refnames" do
-        expectParity "" Nothing
-        expectParity "a..b" Nothing
-        expectParity "../master" Nothing
-        expectParity "-flag" Nothing
-
-      it "matches git branch --remote on local branch shortname collisions" do
-        expectParity "local-collision" Nothing
-
-      it "handles empty commit subjects" do
-        expectParity "empty-subject" (Just "")
-
-      it "handles leading and trailing whitespace in commit subjects" do
-        expectParity "spaced-subject" (Just "  leading and trailing spaces")
-
-      it "returns only the first line for multi-line commit messages" do
-        expectParity "multiline" (Just "multi: 1.0 -> 2.0")
-
-      it "preserves UTF-8 commit subjects" do
-        expectParity "utf8" (Just "utf8: 1.0 -> 2.0 — café")
-
-      it "matches git branch --remote for symbolic refs" do
-        expectParity "sym" (Just "target: 1.0 -> 2.0")
