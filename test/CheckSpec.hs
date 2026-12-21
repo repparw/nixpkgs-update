@@ -6,8 +6,9 @@ import qualified Check
 import Control.Exception (bracket_)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, listDirectory)
 import System.FilePath ((</>))
+import System.IO.Error (isPermissionError, tryIOError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createSymbolicLink, nullFileMode, ownerModes, setFileMode)
 import Test.Hspec
@@ -87,5 +88,12 @@ spec = do
           (setFileMode unreadableDir nullFileMode)
           (setFileMode unreadableDir ownerModes)
           do
-            res <- Check.foundVersionInOutputs "2.0.1" tmpDir
-            res `shouldBe` Nothing
+            readAttempt <- tryIOError (listDirectory unreadableDir)
+            case readAttempt of
+              Right _ ->
+                pendingWith "process can read mode-000 directories"
+              Left err
+                | isPermissionError err -> do
+                    res <- Check.foundVersionInOutputs "2.0.1" tmpDir
+                    res `shouldBe` Nothing
+                | otherwise -> ioError err
