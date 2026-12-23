@@ -172,9 +172,7 @@ build attrPath =
         )
   where
     buildFailedLog = do
-      buildLog <-
-        ourReadProcessInterleaved_ (log attrPath)
-          & fmap (T.lines >>> reverse >>> take 30 >>> reverse >>> T.unlines)
+      buildLog <- ourReadProcessInterleavedLastLines_ 30 (log attrPath)
       throwE ("nix build failed.\n" <> buildLog <> " ")
 
 numberOfFetchers :: Text -> Int
