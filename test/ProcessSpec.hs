@@ -5,6 +5,7 @@ module ProcessSpec where
 import OurPrelude
 import qualified Process as P
 import qualified System.Process.Typed as TP
+import System.Timeout (timeout)
 import Test.Hspec
 
 main :: IO ()
@@ -39,6 +40,9 @@ spec = do
       exitCode <- runM . P.runIO $ P.runSilent largeWriteProc
       exitCode `shouldBe` ExitSuccess
 
-    it "provides immediate EOF on stdin under runIO" do
-      exitCode <- runM . P.runIO $ P.runSilent (TP.shell "cat")
-      exitCode `shouldBe` ExitSuccess
+    it "overrides a nonempty stdin stream with immediate EOF under runIO" do
+      let nonemptyStdinProc =
+            TP.setStdin (TP.byteStringInput "unexpected-stdin\n") $
+              TP.shell "bytes=$(dd bs=1 count=1 2>/dev/null) && test -z \"$bytes\""
+      mExitCode <- timeout 5000000 $ runM . P.runIO $ P.runSilent nonemptyStdinProc
+      mExitCode `shouldBe` Just ExitSuccess
