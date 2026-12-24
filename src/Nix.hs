@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -21,6 +22,7 @@ module Nix
     lookupAttrPath,
     numberOfFetchers,
     numberOfHashes,
+    readLastLogLines,
     resultLink,
     runUpdateScript,
     fakeHashMatching,
@@ -28,12 +30,23 @@ module Nix
   )
 where
 
+import qualified Control.Exception
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import qualified Data.ByteString.Lazy as BSL
+import Data.Foldable (toList)
 import Data.Maybe (fromJust)
+import Data.Sequence (Seq)
+import qualified Data.Sequence as Seq
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as T
+import qualified Data.Text.Encoding.Error as T
 import qualified Git
 import qualified NixpkgsUpdate.Tools as Tools
 import OurPrelude
 import System.Exit ()
+import System.IO (Handle, hClose, hIsEOF, hSetBinaryMode)
+import qualified System.Posix.IO as PosixIO
 import qualified System.Process.Typed as TP
 import Utils (UpdateEnv (..), nixBuildOptions, nixCommonOptions, srcOrMain)
 import Prelude hiding (log)
@@ -163,6 +176,81 @@ buildCmd attrPath =
 log :: Text -> ProcessConfig () () ()
 log attrPath = proc Tools.nix (["--extra-experimental-features", "nix-command", "log", "-f", ".", attrPath & T.unpack] <> nixCommonOptions)
 
+withCloseOnExecPipe :: ((Handle, Handle) -> IO a) -> IO a
+withCloseOnExecPipe =
+  Control.Exception.bracket acquire release
+  where
+    acquire = Control.Exception.mask_ $ do
+      (readFd, writeFd) <- PosixIO.createPipe
+      ( do
+          PosixIO.setFdOption readFd PosixIO.CloseOnExec True
+          PosixIO.setFdOption writeFd PosixIO.CloseOnExec True
+        )
+        `Control.Exception.onException` do
+          closeFdQuietly readFd
+          closeFdQuietly writeFd
+      readHandle <-
+        PosixIO.fdToHandle readFd `Control.Exception.onException` do
+          closeFdQuietly readFd
+          closeFdQuietly writeFd
+      writeHandle <-
+        PosixIO.fdToHandle writeFd `Control.Exception.onException` do
+          hClose readHandle
+          closeFdQuietly writeFd
+      pure (readHandle, writeHandle)
+    release (readHandle, writeHandle) =
+      hClose writeHandle `Control.Exception.finally` hClose readHandle
+    closeFdQuietly fd =
+      PosixIO.closeFd fd `Control.Exception.catch` \(_ :: Control.Exception.IOException) -> pure ()
+
+-- | Stream interleaved stdout and stderr from a subprocess over a single pipe
+-- and retain only the last @maxLines@ newline-delimited lines.
+--
+-- Limitation: memory is bounded by line count rather than byte count, so a
+-- newline-free output stream still accumulates in memory while 'BS8.hGetLine'
+-- reads to the next newline or EOF.
+readLastLogLines ::
+  (MonadIO m) =>
+  Int ->
+  ProcessConfig stdin stdoutIgnored stderrIgnored ->
+  ExceptT Text m Text
+readLastLogLines maxLines pc =
+  tryIOTextET $
+    withCloseOnExecPipe $ \(readHandle, writeHandle) -> do
+      hSetBinaryMode readHandle True
+      let pc' =
+            pc
+              & setStdout (useHandleOpen writeHandle)
+              & setStderr (useHandleOpen writeHandle)
+      withProcessTerm pc' $ \p -> do
+        hClose writeHandle
+        retained <- readLoop readHandle Seq.empty
+        ec <- waitExitCode p
+        case ec of
+          ExitSuccess ->
+            pure
+              ( retained
+                  & toList
+                  & map (T.decodeUtf8With T.lenientDecode)
+                  & T.unlines
+              )
+          ExitFailure _ ->
+            let retainedOut = BSL.fromChunks (map (`BS.snoc` 10) (toList retained))
+             in Control.Exception.throwIO (ExitCodeException ec (silently pc) retainedOut BSL.empty)
+  where
+    readLoop :: Handle -> Seq BS.ByteString -> IO (Seq BS.ByteString)
+    readLoop h !ring = do
+      eof <- hIsEOF h
+      if eof
+        then pure ring
+        else do
+          !line <- BS8.hGetLine h
+          let !ring'
+                | maxLines <= 0 = ring
+                | Seq.length ring >= maxLines = Seq.drop 1 ring Seq.|> line
+                | otherwise = ring Seq.|> line
+          readLoop h ring'
+
 build :: (MonadIO m) => Text -> ExceptT Text m ()
 build attrPath =
   (buildCmd attrPath & runProcess_ & tryIOTextET)
@@ -172,7 +260,7 @@ build attrPath =
         )
   where
     buildFailedLog = do
-      buildLog <- ourReadProcessInterleavedLastLines_ 30 (log attrPath)
+      buildLog <- readLastLogLines 30 (log attrPath)
       throwE ("nix build failed.\n" <> buildLog <> " ")
 
 numberOfFetchers :: Text -> Int
