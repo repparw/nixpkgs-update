@@ -237,10 +237,13 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     -- Calculate output paths for rebuilds and our merge base
     let calcOutpaths = calculateOutpaths options && isNothing skipOutpathBase
-    mergeBaseOutpathSet <-
+    (baseRevMay, mergeBaseOutpathSet) <-
       if calcOutpaths
-        then Outpaths.currentOutpathSet
-        else return $ Outpaths.dummyOutpathSetBefore attrPath
+        then do
+          rev <- Git.headRev
+          ops <- Outpaths.currentOutpathSet
+          return (Just rev, ops)
+        else return (Nothing, Outpaths.dummyOutpathSetBefore attrPath)
 
     -- Get the original values for diffing purposes
     derivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
@@ -326,7 +329,12 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
     --
     -- Outpaths
     -- this sections is very slow
-    editedOutpathSet <- if calcOutpaths then Outpaths.currentOutpathSetUncached else return $ Outpaths.dummyOutpathSetAfter attrPath
+    editedOutpathSet <-
+      if calcOutpaths
+        then case baseRevMay of
+          Just baseRev -> Outpaths.currentOutpathSetSince baseRev
+          Nothing -> Outpaths.currentOutpathSetUncached
+        else return $ Outpaths.dummyOutpathSetAfter attrPath
     let opDiff = S.difference mergeBaseOutpathSet editedOutpathSet
     let numPRebuilds = Outpaths.numPackageRebuilds opDiff
     whenBatch updateEnv do
