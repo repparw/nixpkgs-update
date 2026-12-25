@@ -38,6 +38,7 @@ import Data.Word (Word8)
 import Foreign.C.Error (throwErrnoIfMinus1Retry_)
 import Foreign.C.Types (CInt (..))
 import qualified Git
+import qualified NixpkgsUpdate.Tools as Tools
 import OurPrelude
 import qualified System.Directory
 import System.Environment (getEnvironment)
@@ -216,7 +217,7 @@ outPathAt sourceDir = do
       setEnv env' $
         setWorkingDir sourceDir $
           proc
-            "nix-env"
+            (Tools.nix <> "-env")
             [ "-f",
               outpathFile,
               "-qaP",

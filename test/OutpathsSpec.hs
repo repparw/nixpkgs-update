@@ -18,6 +18,7 @@ import qualified Data.Text.Encoding.Error as T
 import qualified Data.Vector as V
 import GHC.IO.Encoding (getLocaleEncoding, setLocaleEncoding)
 import qualified Git
+import qualified NixpkgsUpdate.Tools as Tools
 import qualified Outpaths
 import System.Directory (createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist, getCurrentDirectory, listDirectory, renameDirectory, withCurrentDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -138,7 +139,7 @@ spec = do
             withEnvVar "NIX_REMOTE" "dummy://" $
               withEnvVar "NIX_PATH" ("nixpkgs=" <> repo) $
                 withCurrentDirectory repo do
-                  let git args = runProcess_ $ proc "git" args
+                  let git args = runProcess_ $ proc Tools.git args
                       opts = Utils.Options False True "fixture" "" False False True True mempty
                       run worker attr = withEnvVar "WORKER_NAME" worker $
                         Update.withWorktree "HEAD" attr (Utils.UpdateEnv attr "1" "2" Nothing opts) do
@@ -166,7 +167,7 @@ spec = do
                   git ["worktree", "add", "-q", "-b", "unrelated", other, "HEAD"]
                   renameDirectory other (parent </> "moved-other")
                   first <- run "worker1" "a"
-                  registered <- readProcessStdout_ $ proc "git" ["worktree", "list", "--porcelain", "-z"]
+                  registered <- readProcessStdout_ $ proc Tools.git ["worktree", "list", "--porcelain", "-z"]
                   BSL.toStrict registered `shouldSatisfy` BS.isInfixOf "branch refs/heads/unrelated\0"
                   writeFile "parent-only.nix" "true"
                   run "worker1" "b" `shouldReturn` first
