@@ -15,13 +15,16 @@ module Update
     prMessage,
     sourceGithubAll,
     updatePackage,
+    withWorktree,
   )
 where
 
 import CVE (CVE, cveID, cveLI)
 import qualified Check
-import Control.Exception (bracket)
+import Control.Exception (bracket, onException)
 import Control.Monad.Writer (execWriterT, tell)
+import Data.Char (isDigit)
+import Data.List (stripPrefix)
 import Data.Maybe (fromJust)
 import Data.Monoid (Alt (..))
 import qualified Data.Set as S
@@ -39,7 +42,8 @@ import OurPrelude
 import qualified Outpaths
 import qualified Rewrite
 import qualified Skiplist
-import System.Directory (doesDirectoryExist, withCurrentDirectory)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, withCurrentDirectory)
+import System.Environment (lookupEnv)
 import System.Posix.Directory (createDirectory)
 import Utils
   ( Boundary (..),
@@ -235,10 +239,10 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       assertNotUpdatedOn updateEnv derivationFile "staging-next"
       assertNotUpdatedOn updateEnv derivationFile "staging-nixos"
 
-    -- Save the unchanged revision before rewrites run. Defer loading, parsing,
-    -- and evaluating baseline outpaths until we know the update is valid.
+    -- Capture a clean same-path inventory now. Defer parsing it until the
+    -- update passes the rewrite and duplicate checks.
     let calcOutpaths = calculateOutpaths options && isNothing skipOutpathBase
-    baseRevision <- if calcOutpaths then Just <$> Git.headRev else pure Nothing
+    baseBytes <- if calcOutpaths then Just <$> Outpaths.currentOutpathBytes else pure Nothing
 
     -- Get the original values for diffing purposes
     derivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
@@ -324,8 +328,8 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
     --
     -- Outpaths
     -- this sections is very slow
-    mergeBaseOutpathSet <- case baseRevision of
-      Just rev -> Outpaths.originalOutpathSet rev
+    mergeBaseOutpathSet <- case baseBytes of
+      Just bytes -> hoistEither $ Outpaths.parseResultsBS bytes
       Nothing -> pure $ Outpaths.dummyOutpathSetBefore attrPath
     editedOutpathSet <- if calcOutpaths then Outpaths.currentOutpathSetUncached else return $ Outpaths.dummyOutpathSetAfter attrPath
     let opDiff = S.difference mergeBaseOutpathSet editedOutpathSet
@@ -730,17 +734,35 @@ updatePackage o updateInfo =
 
 withWorktree :: Text -> Text -> UpdateEnv -> IO a -> IO a
 withWorktree branch attrpath updateEnv action = do
-  bracket
-    ( do
-        dir <- U.worktreeDir
-        let path = dir <> "/" <> T.unpack (T.replace ".lock" "_lock" attrpath)
-        Git.worktreeRemove path
-        Git.delete1 (branchName updateEnv)
-        Git.worktreeAdd path branch updateEnv
-        pure path
-    )
-    ( \path -> do
-        Git.worktreeRemove path
-        Git.delete1 (branchName updateEnv)
-    )
-    (\path -> withCurrentDirectory path action)
+  worker <- lookupEnv "WORKER_NAME"
+  case worker of
+    -- The six systemd workers set WORKER_NAME. Recreate a clean checkout
+    -- at a stable path for each one, so successive jobs on that worker
+    -- can reuse a path-sensitive baseline. Never use the attribute as a
+    -- worker identifier or let two processes clean up each other's tree.
+    Just name
+      | batchUpdate (options updateEnv),
+        calculateOutpaths (options updateEnv),
+        Just number <- stripPrefix "worker" name,
+        not (null number),
+        all isDigit number -> do
+          dir <- (</> "batch-worktrees") <$> U.cacheDir
+          createDirectoryIfMissing True dir
+          let path = dir </> name
+          Outpaths.withFileLock (path <> ".lock") $ runIn Git.removeWorkerCheckout path
+    _ -> do
+      dir <- U.worktreeDir
+      runIn Git.worktreeRemove (dir </> T.unpack (T.replace ".lock" "_lock" attrpath))
+  where
+    runIn remove path =
+      bracket
+        ( do
+            remove path
+            Git.delete1 (branchName updateEnv)
+            Git.worktreeAdd path branch updateEnv `onException` ignoreExitCodeException (remove path)
+        )
+        ( \_ -> do
+            remove path
+            Git.delete1 (branchName updateEnv)
+        )
+        (const $ withCurrentDirectory path action)

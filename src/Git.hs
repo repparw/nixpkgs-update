@@ -17,8 +17,9 @@ module Git
     setupNixpkgs,
     Git.show,
     worktreeAdd,
-    worktreeAddDetached,
+    assertCleanWorktree,
     worktreeRemove,
+    removeWorkerCheckout,
   )
 where
 
@@ -32,10 +33,11 @@ import Data.Time.Clock (addUTCTime, getCurrentTime)
 import qualified Data.Vector as V
 import qualified NixpkgsUpdate.Tools as Tools
 import OurPrelude hiding (throw)
-import System.Directory (doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, setCurrentDirectory)
+import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, pathIsSymbolicLink, setCurrentDirectory)
 import System.Environment.XDG.BaseDir (getUserCacheDir)
 import System.Exit ()
-import System.IO.Error (tryIOError)
+import System.FilePath (takeDirectory, takeFileName)
+import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Env (setEnv)
 import Utils (Options (..), UpdateEnv (..), branchName, branchPrefix)
 
@@ -49,9 +51,12 @@ worktreeAdd :: FilePath -> Text -> UpdateEnv -> IO ()
 worktreeAdd path commitish updateEnv =
   runProcessNoIndexIssue_IO $ silently $ procGit ["worktree", "add", "-b", T.unpack (branchName updateEnv), path, T.unpack commitish]
 
-worktreeAddDetached :: FilePath -> Text -> IO ()
-worktreeAddDetached path commitish =
-  runProcessNoIndexIssue_IO $ silently $ procGit ["worktree", "add", "--detach", path, T.unpack commitish]
+assertCleanWorktree :: (MonadIO m) => ExceptT Text m ()
+assertCleanWorktree = do
+  (changes, _) <- ourReadProcess_ $ procGit ["diff", "--raw", "HEAD"]
+  -- Include ignored files and empty directories observable by Nix.
+  (others, _) <- ourReadProcess_ $ procGit ["ls-files", "--others", "--directory", "-z"]
+  unless (T.null changes && T.null others) $ throwE "Refusing to cache a dirty outpath baseline"
 
 worktreeRemove :: FilePath -> IO ()
 worktreeRemove path = do
@@ -59,6 +64,27 @@ worktreeRemove path = do
   if exist
     then runProcessNoIndexIssue_IO $ silently $ procGit ["worktree", "remove", "--force", path]
     else return ()
+
+-- Under the worker lock, recover only this slot's registration, including
+-- one left behind when its directory disappeared. Never prune other jobs.
+removeWorkerCheckout :: FilePath -> IO ()
+removeWorkerCheckout path = do
+  -- Git resolves symlinks too. Check on acquisition and release, including
+  -- dangling links, before passing any slot to worktree remove --force.
+  forM_ [takeDirectory path, path] $ \candidate -> do
+    link <- tryIOError $ pathIsSymbolicLink candidate
+    case link of
+      Left e | not (isDoesNotExistError e) -> throwIO e
+      Right True -> fail ("Refusing a symlink in worker checkout: " <> candidate)
+      _ -> pure ()
+  parent <- canonicalizePath (takeDirectory path)
+  let absolute = parent </> takeFileName path
+  (worktrees, _) <- readProcess_ $ procGit ["worktree", "list", "--porcelain", "-z"]
+  let fields = T.splitOn "\0" (bytestringToText worktrees)
+  when (("worktree " <> T.pack absolute) `elem` fields) $
+    runProcessNoIndexIssue_IO $
+      silently $
+        procGit ["worktree", "remove", "--force", absolute]
 
 checkout :: Text -> Text -> ProcessConfig () () ()
 checkout branch target =
@@ -195,7 +221,7 @@ commit ref =
   runProcessNoIndexIssue_ (procGit ["commit", "-am", T.unpack ref])
 
 headRev :: (MonadIO m) => ExceptT Text m Text
-headRev = T.strip <$> readProcessInterleavedNoIndexIssue_ (procGit ["rev-parse", "HEAD"])
+headRev = T.strip . fst <$> ourReadProcess_ (procGit ["rev-parse", "HEAD"])
 
 deleteBranchesEverywhere :: Vector Text -> IO ()
 deleteBranchesEverywhere branches = do

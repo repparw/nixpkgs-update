@@ -5,7 +5,7 @@
 
 module Outpaths
   ( currentOutpathSet,
-    originalOutpathSet,
+    currentOutpathBytes,
     currentOutpathSetUncached,
     ResultLine,
     dummyOutpathSetBefore,
@@ -18,11 +18,13 @@ module Outpaths
     lookupOutPathByRevBS,
     cachedOutpathBytesWith,
     writeFileAtomic,
+    withFileLock,
   )
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVarMasked)
 import qualified Control.Exception as E
+import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.List (sort)
@@ -31,7 +33,6 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as T
 import qualified Data.Text.Encoding.Error as T
-import qualified Data.Text.IO as T
 import qualified Data.Vector as V
 import Data.Word (Word8)
 import Foreign.C.Error (throwErrnoIfMinus1Retry_)
@@ -40,9 +41,8 @@ import qualified Git
 import OurPrelude
 import qualified System.Directory
 import System.Environment (getEnvironment)
-import System.IO (hClose, openBinaryTempFile)
+import System.IO (hClose, openBinaryTempFile, stderr)
 import System.IO.Error (isDoesNotExistError)
-import System.IO.Temp (withTempDirectory)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified System.Posix.Files as F
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, openFd)
@@ -51,6 +51,7 @@ import System.Posix.Types (Fd (..))
 import Text.Parsec (parse)
 import Text.Parser.Char
 import Text.Parser.Combinators
+import Text.Printf (printf)
 import qualified Utils
 
 foreign import ccall interruptible "sys/file.h flock"
@@ -209,12 +210,7 @@ outPathAt sourceDir = do
   liftIO $ putStrLn "[outpaths] eval start"
   config <- liftIO $ do
     env <- getEnvironment
-    -- Evaluate from the tree being measured and shadow any existing nixpkgs
-    -- entry in NIX_PATH so an edited worktree cannot satisfy `<nixpkgs>`
-    -- lookups for the baseline revision.
-    let nixPath = case lookup "NIX_PATH" env of
-          Just existing | not (null existing) -> "nixpkgs=" <> sourceDir <> ":" <> existing
-          _ -> "nixpkgs=" <> sourceDir
+    let nixPath = "nixpkgs=" <> sourceDir
         env' = ("NIX_PATH", nixPath) : filter ((/= "NIX_PATH") . fst) env
     pure $
       setEnv env' $
@@ -228,29 +224,22 @@ outPathAt sourceDir = do
               "--out-path",
               "--arg",
               "path",
-              sourceDir,
+              "./.",
               "--arg",
               "checkMeta",
               "true",
               "--show-trace"
             ]
-  result <- normalizeProcessOutput <$> ourReadProcessInterleavedBS_ config
+  -- Diagnostics may contain checkout-specific paths. Only stdout is an inventory.
+  (output, diagnostics) <- tryIOTextET $ readProcess_ config
+  liftIO $ BSL.hPut stderr diagnostics
+  let result = normalizeProcessOutput output
+  when (BS.null result) $ throwError "nix-env returned an empty outpath inventory"
   liftIO $ putStrLn "[outpaths] eval end"
   pure result
 
 outPath :: (MonadIO m) => ExceptT Text m BS.ByteString
 outPath = liftIO System.Directory.getCurrentDirectory >>= outPathAt
-
-outPathAtRev :: Text -> ExceptT Text IO BS.ByteString
-outPathAtRev rev = do
-  worktreeBase <- liftIO Utils.worktreeDir
-  result <- liftIO $ withTempDirectory worktreeBase "outpaths" \tmpDir -> do
-    let baselineDir = tmpDir </> "baseline"
-    E.bracket_
-      (Git.worktreeAddDetached baselineDir rev)
-      (Git.worktreeRemove baselineDir)
-      (runExceptT $ outPathAt baselineDir)
-  hoistEither result
 
 data Outpath = Outpath
   { mayName :: Maybe Text,
@@ -274,6 +263,11 @@ package (FastResultLine attrArch _) =
         else T.decodeUtf8With T.lenientDecode (BS.init prefix)
 package (SlowResultLine pkg _ _) = pkg
 
+-- Older entries may contain locale-encoded text, diagnostics or paths from
+-- the caller's checkout. They cannot safely be reused for this evaluation.
+cacheName :: Text -> FilePath
+cacheName rev = "utf8-v3-" <> T.unpack rev
+
 -- Singleflight cached outpath retrieval: lock-free read on warm hit,
 -- exclusive flock + double-checked lookup + atomic temp+rename on cold miss.
 cachedOutpathBytesWith ::
@@ -293,7 +287,7 @@ cachedOutpathBytesWith rev compute = do
           Just paths -> pure paths
           Nothing -> do
             paths <- compute
-            liftIO $ writeFileAtomic dir (T.unpack rev) paths
+            liftIO $ writeFileAtomic dir (cacheName rev) paths
             pure paths
       hoistEither res
 
@@ -301,18 +295,24 @@ cachedOutpathBytesWith rev compute = do
 -- testInput :: Text
 -- testInput =
 --   "haskellPackages.amazonka-dynamodb-streams.x86_64-linux                        doc=/nix/store/m4rpsc9nx0qcflh9ni6qdlg6hbkwpicc-amazonka-dynamodb-streams-1.6.0-doc;/nix/store/rvd4zydr22a7j5kgnmg5x6695c7bgqbk-amazonka-dynamodb-streams-1.6.0\nhaskellPackages.agum.x86_64-darwin                                            doc=/nix/store/n526rc0pa5h0krdzsdni5agcpvcd3cb9-agum-2.7-doc;/nix/store/s59r75svbjm724q5iaprq4mln5k6wcr9-agum-2.7"
-currentOutpathSet :: (MonadIO m) => ExceptT Text m (Set ResultLine)
-currentOutpathSet = do
+-- Nix can observe the absolute path. A different worktree at the same
+-- revision can legitimately have different derivations. Evaluate cold
+-- baselines in-place before any edits and retain the exact bytes for later.
+currentOutpathBytes :: (MonadIO m) => ExceptT Text m BS.ByteString
+currentOutpathBytes = do
+  repo <- liftIO System.Directory.getCurrentDirectory
   rev <- Git.headRev
-  op <- ExceptT $ liftIO $ runExceptT $ cachedOutpathBytesWith rev outPath
-  parseResultsBS op & hoistEither
+  Git.assertCleanWorktree
+  let scope = T.pack $ concatMap (printf "%02x") $ BS.unpack $ SHA256.hash $ T.encodeUtf8 $ T.pack repo
+  ExceptT $ liftIO $ runExceptT $ cachedOutpathBytesWith (rev <> "-" <> scope) do
+    bytes <- outPathAt repo
+    Git.assertCleanWorktree
+    after <- Git.headRev
+    unless (after == rev) $ throwE "HEAD changed during baseline evaluation"
+    pure bytes
 
--- Use an unmodified checkout when the baseline is requested after an update
--- script has edited the working tree. Cached results do not need a worktree.
-originalOutpathSet :: Text -> ExceptT Text IO (Set ResultLine)
-originalOutpathSet rev = do
-  op <- cachedOutpathBytesWith rev (outPathAtRev rev)
-  parseResultsBS op & hoistEither
+currentOutpathSet :: (MonadIO m) => ExceptT Text m (Set ResultLine)
+currentOutpathSet = currentOutpathBytes >>= hoistEither . parseResultsBS
 
 currentOutpathSetUncached :: (MonadIO m) => ExceptT Text m (Set ResultLine)
 currentOutpathSetUncached = do
@@ -322,7 +322,7 @@ currentOutpathSetUncached = do
 lookupOutPathByRevBS :: (MonadIO m) => Text -> m (Maybe BS.ByteString)
 lookupOutPathByRevBS rev = do
   dir <- Utils.outpathCacheDir
-  let file = dir </> T.unpack rev
+  let file = dir </> (cacheName rev)
   mRaw <-
     liftIO $
       (Just <$> BS.readFile file)
@@ -332,11 +332,9 @@ lookupOutPathByRevBS rev = do
             else E.throwIO e
   case mRaw of
     Nothing -> pure Nothing
-    -- Fast path: ASCII-only cache files decode identically across ASCII,
-    -- UTF-8, and Latin-1 locales without copying through Text.
     Just raw
-      | BS.all (< 0x80) raw -> pure (Just raw)
-      | otherwise -> Just . T.encodeUtf8 <$> liftIO (T.readFile file)
+      | BS.null raw || not (BS.isValidUtf8 raw) -> pure Nothing
+      | otherwise -> pure (Just raw)
 
 lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe Text)
 lookupOutPathByRev rev =

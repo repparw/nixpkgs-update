@@ -8,26 +8,30 @@ import Control.Monad (forM, forM_, replicateM)
 import Control.Monad.Except (runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BSL
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as T
 import qualified Data.Text.Encoding.Error as T
 import qualified Data.Vector as V
 import GHC.IO.Encoding (getLocaleEncoding, setLocaleEncoding)
+import qualified Git
 import qualified Outpaths
-import System.Directory (createDirectory, doesFileExist, listDirectory)
+import System.Directory (createDirectory, createDirectoryIfMissing, createDirectoryLink, doesFileExist, getCurrentDirectory, listDirectory, renameDirectory, withCurrentDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
 import System.IO (TextEncoding, latin1, mkTextEncoding, utf8)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Process (ProcessStatus (Exited), exitImmediately, forkProcess, getProcessStatus)
+import System.Process.Typed (proc, readProcessStdout_, runProcess_)
 import Test.Hspec
 import Text.Parsec (parse)
 import Text.Parser.Char
 import Text.Parser.Combinators
+import qualified Update
 import qualified Utils
 
 -- Reference copy of the original Parsec parser for differential parity checks.
@@ -112,7 +116,7 @@ withTempCacheDir action =
 withCachedBytes :: TextEncoding -> BS.ByteString -> IO a -> IO a
 withCachedBytes encoding bytes action =
   withTempCacheDir \cacheDir -> do
-    BS.writeFile (cacheDir </> "deadbeef") bytes
+    BS.writeFile (cacheDir </> "utf8-v3-deadbeef") bytes
     E.bracket getLocaleEncoding setLocaleEncoding \_ -> do
       setLocaleEncoding encoding
       action
@@ -122,6 +126,62 @@ main = hspec spec
 
 spec :: Spec
 spec = do
+  describe "worktree cleanup" do
+    it "allows pre-cleaning a fresh package path" do
+      withSystemTempDirectory "fresh-package" \dir ->
+        Git.worktreeRemove (dir </> "missing")
+
+    it "reuses a clean path within a worker, isolates workers, and ignores checkout diagnostics" do
+      withTempCacheDir $ \cacheDir ->
+        withSystemTempDirectory "outpath-repo" $ \repo ->
+          withEnvVar "GIT_CONFIG_GLOBAL" "/dev/null" $
+            withEnvVar "NIX_REMOTE" "dummy://" $
+              withEnvVar "NIX_PATH" ("nixpkgs=" <> repo) $
+                withCurrentDirectory repo do
+                  let git args = runProcess_ $ proc "git" args
+                      opts = Utils.Options False True "fixture" "" False False True True mempty
+                      run worker attr = withEnvVar "WORKER_NAME" worker $
+                        Update.withWorktree "HEAD" attr (Utils.UpdateEnv attr "1" "2" Nothing opts) do
+                          root <- getCurrentDirectory
+                          Right clean <- runExceptT Outpaths.currentOutpathBytes
+                          writeFile "version.nix" "\"2\""
+                          Right edited <- runExceptT Outpaths.currentOutpathSetUncached
+                          baselineSet <- either (fail . T.unpack) pure (Outpaths.parseResultsBS clean)
+                          V.toList (Outpaths.packageRebuilds (S.difference baselineSet edited)) `shouldBe` ["package"]
+                          pure (root, clean)
+                  git ["init", "-q"]
+                  forM_ ["lib", "pkgs/top-level", "nixos"] $ createDirectoryIfMissing True
+                  writeFile "lib/default.nix" "{ inherit (builtins) isAttrs mapAttrs; }"
+                  writeFile "mk.nix" "name: derivation { inherit name; system = \"x86_64-linux\"; builder = \"/bin/false\"; }"
+                  writeFile "version.nix" "\"1\""
+                  writeFile "pkgs/top-level/release.nix" "_: builtins.trace (toString ./.) { package.x86_64-linux = import ../../mk.nix (\"pkg-\" + import ../../version.nix); }"
+                  writeFile "nixos/release.nix" "_: { tests.simple-container.x86_64-linux = import ../mk.nix (builtins.baseNameOf (toString ../.)); tests.simple-vm.x86_64-linux = import ../mk.nix (if (builtins.tryEval <nixpkgs/parent-only.nix>).success then \"leaked\" else \"ok\"); }"
+                  git ["add", "."]
+                  git ["-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"]
+                  parent <- Utils.cacheDir
+                  let stale = parent </> "batch-worktrees/worker1"
+                  git ["worktree", "add", "-q", "-b", "prior", stale, "HEAD"]
+                  renameDirectory stale (parent </> "moved")
+                  let other = parent </> "unrelated"
+                  git ["worktree", "add", "-q", "-b", "unrelated", other, "HEAD"]
+                  renameDirectory other (parent </> "moved-other")
+                  first <- run "worker1" "a"
+                  registered <- readProcessStdout_ $ proc "git" ["worktree", "list", "--porcelain", "-z"]
+                  BSL.toStrict registered `shouldSatisfy` BS.isInfixOf "branch refs/heads/unrelated\0"
+                  writeFile "parent-only.nix" "true"
+                  run "worker1" "b" `shouldReturn` first
+                  (root2, bytes2) <- run "worker2" "c"
+                  root2 `shouldNotBe` fst first
+                  bytes2 `shouldNotBe` snd first
+                  names <- listDirectory cacheDir
+                  length (filter ("utf8-v3-" `isPrefixOf`) names) `shouldBe` 2
+                  -- A symlink must never redirect force removal to another slot.
+                  git ["worktree", "add", "-q", "-b", "neighbor", root2, "HEAD"]
+                  writeFile (root2 </> "marker") "keep"
+                  createDirectoryLink root2 stale
+                  run "worker1" "blocked" `shouldThrow` anyIOException
+                  doesFileExist (root2 </> "marker") `shouldReturn` True
+
   describe "parseResultsBS" do
     it "treats column padding width changes as identical" do
       let baseline = "haskellPackages.foo.x86_64-linux    doc=/nix/store/aaa-doc;/nix/store/bbb\n"
@@ -229,23 +289,23 @@ spec = do
 
     it "throws IOException when cache entry is a directory" do
       withTempCacheDir \cacheDir -> do
-        createDirectory (cacheDir </> "deadbeef")
+        createDirectory (cacheDir </> "utf8-v3-deadbeef")
         lookupCache `shouldThrow` anyIOException
 
-    it "rejects invalid bytes in a UTF-8 locale" do
-      withCachedBytes utf8 (encoded <> BS.singleton 0xff) $
-        lookupCache `shouldThrow` anyIOException
+    it "ignores legacy, empty and corrupt entries" do
+      withTempCacheDir \cacheDir -> do
+        BS.writeFile (cacheDir </> "deadbeef") encoded
+        lookupCache `shouldReturn` Nothing
+      forM_ ["", encoded <> BS.singleton 0xff] \bytes ->
+        withCachedBytes utf8 bytes $
+          lookupCache `shouldReturn` Nothing
 
-    it "rejects UTF-8 outside the ASCII range in the C locale" do
+    it "returns exactly the writer's bytes regardless of the reader's locale" do
       ascii <- mkTextEncoding "ASCII"
-      withCachedBytes ascii encoded $
-        lookupCache `shouldThrow` anyIOException
-
-    it "decodes non-ASCII cache entries using the locale encoding" do
-      withCachedBytes utf8 encoded $
-        lookupCache `shouldReturn` Just row
-      withCachedBytes latin1 "pr\233fix.x86_64-linux  /nix/store/aaa\n" $
-        lookupCache `shouldReturn` Just row
+      forM_ [utf8, latin1, ascii] \encoding ->
+        withCachedBytes encoding encoded do
+          lookupCache `shouldReturn` Just row
+          runExceptT (Outpaths.cachedOutpathBytesWith "deadbeef" (throwError "unexpected miss")) `shouldReturn` Right encoded
 
   describe "cachedOutpathBytesWith singleflight and atomic writes" do
     it "runs evaluation once for 4 concurrent Haskell threads on a cold rev" do
@@ -265,7 +325,7 @@ spec = do
         results <- mapM takeMVar dones
         readIORef evalCount `shouldReturn` 1
         results `shouldBe` replicate 4 (Right payload)
-        BS.readFile (cacheDir </> T.unpack rev) `shouldReturn` payload
+        BS.readFile (cacheDir </> ("utf8-v3-" <> T.unpack rev)) `shouldReturn` payload
         entries <- listDirectory cacheDir
         filter (".tmp." `isInfixOf`) entries `shouldBe` []
 
@@ -292,7 +352,7 @@ spec = do
         length (BS.split 10 evalLines) `shouldBe` 2 -- exactly one "1\n" line
         forM_ [1 .. workerCount] \i ->
           BS.readFile (cacheDir </> ("worker-" <> show i <> ".out")) `shouldReturn` payload
-        BS.readFile (cacheDir </> T.unpack rev) `shouldReturn` payload
+        BS.readFile (cacheDir </> ("utf8-v3-" <> T.unpack rev)) `shouldReturn` payload
         entries <- listDirectory cacheDir
         filter (".tmp." `isInfixOf`) entries `shouldBe` []
 
@@ -302,14 +362,14 @@ spec = do
             payload = "ok.x86_64-linux  /nix/store/good\n"
         r1 <- runExceptT $ Outpaths.cachedOutpathBytesWith rev (throwError "eval failed")
         r1 `shouldBe` Left "eval failed"
-        doesFileExist (cacheDir </> T.unpack rev) `shouldReturn` False
+        doesFileExist (cacheDir </> ("utf8-v3-" <> T.unpack rev)) `shouldReturn` False
         entriesAfterFail <- listDirectory cacheDir
         filter (".tmp." `isInfixOf`) entriesAfterFail `shouldBe` []
 
         -- Subsequent caller cleanly evaluates and writes cache.
         r2 <- runExceptT $ Outpaths.cachedOutpathBytesWith rev (pure payload)
         r2 `shouldBe` Right payload
-        BS.readFile (cacheDir </> T.unpack rev) `shouldReturn` payload
+        BS.readFile (cacheDir </> ("utf8-v3-" <> T.unpack rev)) `shouldReturn` payload
 
     it "releases lock and leaves no stray files when interrupted by an async exception" do
       withTempCacheDir \cacheDir -> do
@@ -328,11 +388,11 @@ spec = do
         takeMVar started
         killThread tid
         takeMVar finished
-        doesFileExist (cacheDir </> T.unpack rev) `shouldReturn` False
+        doesFileExist (cacheDir </> ("utf8-v3-" <> T.unpack rev)) `shouldReturn` False
         entriesAfterKill <- listDirectory cacheDir
         filter (".tmp." `isInfixOf`) entriesAfterKill `shouldBe` []
 
         -- Subsequent caller acquires the released lock and populates cache.
         r <- runExceptT $ Outpaths.cachedOutpathBytesWith rev (pure payload)
         r `shouldBe` Right payload
-        BS.readFile (cacheDir </> T.unpack rev) `shouldReturn` payload
+        BS.readFile (cacheDir </> ("utf8-v3-" <> T.unpack rev)) `shouldReturn` payload
