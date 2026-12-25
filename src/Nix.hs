@@ -2,9 +2,17 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Nix
-  ( assertNewerVersion,
+  ( PreEval (..),
+    PostEval (..),
+    assertNewerVersion,
     assertOldVersionOn,
     build,
+    decodePostEval,
+    decodePreEval,
+    emptyPostEval,
+    evalPostMetadata,
+    evalPreMetadata,
+    fakeHashMatching,
     getAttr,
     getAttrString,
     getChangelog,
@@ -21,13 +29,20 @@ module Nix
     lookupAttrPath,
     numberOfFetchers,
     numberOfHashes,
+    positionToDerivationFile,
+    postEvalApplyExpr,
+    preEvalApplyExpr,
     resultLink,
     runUpdateScript,
-    fakeHashMatching,
+    stripPositionLine,
     version,
   )
 where
 
+import Data.Aeson (FromJSON (..), withObject, (.:), (.:?))
+import qualified Data.Aeson as Aeson
+import qualified Data.ByteString.Lazy as BSL
+import Data.Char (isDigit)
 import Data.Maybe (fromJust)
 import qualified Data.Text as T
 import qualified Git
@@ -38,6 +53,199 @@ import qualified System.Process.Typed as TP
 import Utils (UpdateEnv (..), nixBuildOptions, nixCommonOptions, srcOrMain)
 import Prelude hiding (log)
 
+-- | Hermetic nixpkgs arguments for metadata `nix eval -f .` calls.
+-- Matches the pure flake defaults (`config = {}`, `overlays = []`, so
+-- `allowAliases = true`) without reading user `~/.config/nixpkgs/*` or
+-- copying a dirty git worktree into the Nix store.
+nixEvalOptions :: [String]
+nixEvalOptions =
+  [ "--arg",
+    "config",
+    "{}",
+    "--arg",
+    "overlays",
+    "[ ]"
+  ]
+
+data PreEval = PreEval
+  { preHasUpdateScript :: Bool,
+    prePosition :: Maybe Text,
+    preHash :: Maybe Text,
+    preSrcUrl :: Maybe Text,
+    preRev :: Maybe Text,
+    preVersion :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+instance FromJSON PreEval where
+  parseJSON = withObject "PreEval" $ \o ->
+    PreEval
+      <$> o .: "hasUpdateScript"
+      <*> (fmap T.strip <$> o .:? "position")
+      <*> (fmap T.strip <$> o .:? "hash")
+      <*> (fmap T.strip <$> o .:? "srcUrl")
+      <*> (fmap T.strip <$> o .:? "rev")
+      <*> (fmap T.strip <$> o .:? "version")
+
+data PostEval = PostEval
+  { postHash :: Maybe Text,
+    postSrcUrl :: Maybe Text,
+    postRev :: Maybe Text,
+    postVersion :: Maybe Text,
+    postDescription :: Text,
+    postHomepage :: Text,
+    postChangelog :: Text,
+    postMaintainers :: Text
+  }
+  deriving (Eq, Show)
+
+instance FromJSON PostEval where
+  parseJSON = withObject "PostEval" $ \o ->
+    PostEval
+      <$> (fmap T.strip <$> o .:? "hash")
+      <*> (fmap T.strip <$> o .:? "srcUrl")
+      <*> (fmap T.strip <$> o .:? "rev")
+      <*> (fmap T.strip <$> o .:? "version")
+      <*> (maybe "" T.strip <$> o .:? "description")
+      <*> (maybe "" T.strip <$> o .:? "homepage")
+      <*> (maybe "" T.strip <$> o .:? "changelog")
+      <*> (maybe "" T.strip <$> o .:? "maintainers")
+
+emptyPostEval :: PostEval
+emptyPostEval = PostEval Nothing Nothing Nothing Nothing "" "" "" ""
+
+decodePreEval :: BSL.ByteString -> Either Text PreEval
+decodePreEval = first T.pack . Aeson.eitherDecode
+
+decodePostEval :: BSL.ByteString -> Either Text PostEval
+decodePostEval = first T.pack . Aeson.eitherDecode
+
+-- | Strip a trailing ":<line>" suffix from a Nix `meta.position` string.
+stripPositionLine :: Text -> Text
+stripPositionLine pos =
+  case T.breakOnEnd ":" pos of
+    ("", _) -> pos
+    (prefixWithColon, linePart)
+      | not (T.null linePart) && T.all isDigit linePart ->
+          T.dropEnd 1 prefixWithColon
+      | otherwise -> pos
+
+-- | Convert an absolute `meta.position` string into a path relative to
+-- `nixpkgsDir`, matching `Nix.getDerivationFile`.
+positionToDerivationFile :: FilePath -> Text -> Maybe Text
+positionToDerivationFile npDir pos =
+  T.stripPrefix (T.pack npDir <> "/") (stripPositionLine (T.strip pos))
+
+-- Shared Nix helper prelude matching `nix eval --raw` string coercion and
+-- `Utils.srcOrMain` (`p.src`, then `p.originalSrc`, then `p`) without
+-- triggering uncatchable type errors or aborting sibling fields.
+nixMetadataHelpers :: Text
+nixMetadataHelpers =
+  T.unlines
+    [ "toRaw = v:",
+      "  let ev = builtins.tryEval v; in",
+      "  if !ev.success then null",
+      "  else let x = ev.value; in",
+      "    if builtins.isString x then x",
+      "    else if builtins.isPath x then",
+      "      let s = builtins.tryEval \"${x}\"; in if s.success then s.value else null",
+      "    else if builtins.isAttrs x then",
+      "      if x ? __toString then",
+      "        let",
+      "          fn = builtins.tryEval x.__toString;",
+      "          res = if fn.success && builtins.isFunction fn.value then builtins.tryEval (fn.value x) else { success = false; };",
+      "        in if res.success && builtins.isString res.value then res.value else null",
+      "      else if x ? outPath then",
+      "        let op = builtins.tryEval x.outPath; in if op.success && builtins.isString op.value then op.value else null",
+      "      else null",
+      "    else null;",
+      "tryAttr = name: s:",
+      "  let evS = builtins.tryEval s; in",
+      "  if evS.success && builtins.isAttrs evS.value && builtins.hasAttr name evS.value",
+      "  then builtins.tryEval (builtins.getAttr name evS.value)",
+      "  else { success = false; };",
+      "candidates =",
+      "  let cSrc = tryAttr \"src\" p; cOrig = tryAttr \"originalSrc\" p; in",
+      "  (if cSrc.success && builtins.isAttrs cSrc.value then [ cSrc.value ] else [ ])",
+      "  ++ (if cOrig.success && builtins.isAttrs cOrig.value then [ cOrig.value ] else [ ])",
+      "  ++ (if builtins.isAttrs p then [ p ] else [ ]);",
+      "firstOf = getter:",
+      "  let go = xs:",
+      "    if xs == [ ] then null",
+      "    else let v = getter (builtins.head xs); in if v != null then v else go (builtins.tail xs);",
+      "  in go candidates;",
+      "getHash = s:",
+      "  let d = tryAttr \"drvAttrs\" s; in",
+      "  if d.success then",
+      "    let h = tryAttr \"outputHash\" d.value; in if h.success then toRaw h.value else null",
+      "  else null;",
+      "getSrcUrl = s:",
+      "  let d = tryAttr \"drvAttrs\" s; in",
+      "  if d.success then",
+      "    let u = tryAttr \"urls\" d.value; in",
+      "    if u.success && builtins.isList u.value && builtins.length u.value > 0",
+      "    then toRaw (builtins.elemAt u.value 0)",
+      "    else null",
+      "  else null;",
+      "getAttrStr = name: s:",
+      "  let a = tryAttr name s; in if a.success then toRaw a.value else null;"
+    ]
+
+preEvalApplyExpr :: Text
+preEvalApplyExpr =
+  T.unlines
+    [ "p: let",
+      "  hasUpdateScript = builtins.hasAttr \"updateScript\" p;",
+      nixMetadataHelpers,
+      "  metaPos =",
+      "    let m = tryAttr \"meta\" p; in",
+      "    if m.success then",
+      "      let pos = tryAttr \"position\" m.value; in",
+      "      if pos.success && builtins.isString pos.value then pos.value else null",
+      "    else null;",
+      "in {",
+      "  inherit hasUpdateScript;",
+      "  position = metaPos;",
+      "  hash = firstOf getHash;",
+      "  srcUrl = firstOf getSrcUrl;",
+      "  rev = firstOf (getAttrStr \"rev\");",
+      "  version = firstOf (getAttrStr \"version\");",
+      "}"
+    ]
+
+postEvalApplyExpr :: Text
+postEvalApplyExpr =
+  T.unlines
+    [ "p: let",
+      nixMetadataHelpers,
+      "  metaStr = name:",
+      "    let m = tryAttr \"meta\" p; in",
+      "    if m.success then",
+      "      let v = tryAttr name m.value; in if v.success then toRaw v.value else null",
+      "    else null;",
+      "  maintainers =",
+      "    let",
+      "      m = tryAttr \"meta\" p;",
+      "      ms = if m.success then tryAttr \"maintainers\" m.value else { success = false; };",
+      "      gh = x:",
+      "        let g = tryAttr \"github\" x; in",
+      "        if g.success && builtins.isString g.value && g.value != \"\" then \"@\" + g.value else null;",
+      "    in",
+      "    if ms.success && builtins.isList ms.value",
+      "    then builtins.concatStringsSep \" \" (builtins.filter (x: x != null) (map gh ms.value))",
+      "    else \"\";",
+      "in {",
+      "  hash = firstOf getHash;",
+      "  srcUrl = firstOf getSrcUrl;",
+      "  rev = firstOf (getAttrStr \"rev\");",
+      "  version = firstOf (getAttrStr \"version\");",
+      "  description = metaStr \"description\";",
+      "  homepage = metaStr \"homepage\";",
+      "  changelog = metaStr \"changelog\";",
+      "  inherit maintainers;",
+      "}"
+    ]
+
 nixEvalApply ::
   (MonadIO m) =>
   Text ->
@@ -45,7 +253,13 @@ nixEvalApply ::
   ExceptT Text m Text
 nixEvalApply applyFunc attrPath =
   ourReadProcess_
-    (proc Tools.nix (["--extra-experimental-features", "nix-command", "--extra-experimental-features", "flakes", "eval", ".#" <> T.unpack attrPath, "--apply", T.unpack applyFunc]))
+    ( proc
+        Tools.nix
+        ( ["--extra-experimental-features", "nix-command", "eval", "-f", ".", T.unpack attrPath]
+            <> nixEvalOptions
+            <> ["--apply", T.unpack applyFunc]
+        )
+    )
     & fmapRT (fst >>> T.strip)
 
 nixEvalApplyRaw ::
@@ -55,8 +269,40 @@ nixEvalApplyRaw ::
   ExceptT Text m Text
 nixEvalApplyRaw applyFunc attrPath =
   ourReadProcess_
-    (proc Tools.nix (["--extra-experimental-features", "nix-command", "--extra-experimental-features", "flakes", "eval", ".#" <> T.unpack attrPath, "--raw", "--apply", T.unpack applyFunc]))
+    ( proc
+        Tools.nix
+        ( ["--extra-experimental-features", "nix-command", "eval", "-f", ".", T.unpack attrPath]
+            <> nixEvalOptions
+            <> ["--raw", "--apply", T.unpack applyFunc]
+        )
+    )
     & fmapRT (fst >>> T.strip)
+
+nixEvalApplyJson ::
+  (MonadIO m) =>
+  [String] ->
+  (BSL.ByteString -> Either Text a) ->
+  Text ->
+  Text ->
+  ExceptT Text m a
+nixEvalApplyJson evalOpts decoder applyFunc attrPath = do
+  (stdoutBS, _) <-
+    readProcess_
+      ( proc
+          Tools.nix
+          ( ["--extra-experimental-features", "nix-command", "eval", "-f", ".", T.unpack attrPath]
+              <> evalOpts
+              <> ["--json", "--apply", T.unpack applyFunc]
+          )
+      )
+      & tryIOTextET
+  hoistEither (decoder stdoutBS)
+
+evalPreMetadata :: (MonadIO m) => Text -> ExceptT Text m PreEval
+evalPreMetadata = nixEvalApplyJson nixEvalOptions decodePreEval preEvalApplyExpr
+
+evalPostMetadata :: (MonadIO m) => Text -> ExceptT Text m PostEval
+evalPostMetadata = nixEvalApplyJson nixEvalOptions decodePostEval postEvalApplyExpr
 
 nixEvalExpr ::
   (MonadIO m) =>
@@ -90,27 +336,66 @@ assertNewerVersion updateEnv = do
             <> " "
         )
 
--- This is extremely slow but gives us the best results we know of
-lookupAttrPath :: (MonadIO m) => UpdateEnv -> ExceptT Text m Text
-lookupAttrPath updateEnv =
-  -- lookup attrpath by nix-env
-  ( proc
-      Tools.nix
-      ( [ "-qa",
-          (packageName updateEnv <> "-" <> oldVersion updateEnv) & T.unpack,
-          "-f",
-          ".",
-          "--attr-path"
+data AttrPathCheck = AttrPathCheck (Maybe Text) (Maybe Text)
+
+instance FromJSON AttrPathCheck where
+  parseJSON = withObject "AttrPathCheck" $ \o ->
+    AttrPathCheck
+      <$> (fmap T.strip <$> o .:? "name")
+      <*> (fmap T.strip <$> o .:? "version")
+
+evalAttrPathCheck :: (MonadIO m) => Text -> ExceptT Text m AttrPathCheck
+evalAttrPathCheck =
+  nixEvalApplyJson
+    nixCommonOptions
+    (first T.pack . Aeson.eitherDecode)
+    ( T.unlines
+        [ "p: let",
+          "  getStr = name:",
+          "    if builtins.isAttrs p && builtins.hasAttr name p then",
+          "      let ev = builtins.tryEval (builtins.getAttr name p); in",
+          "      if ev.success && builtins.isString ev.value then ev.value else null",
+          "    else null;",
+          "in {",
+          "  name = getStr \"name\";",
+          "  version = getStr \"version\";",
+          "}"
         ]
-          <> nixCommonOptions
-      )
-      & ourReadProcess_
-      >>= (fst >>> T.words >>> tryHead "No output from nix-env")
-  )
-    <|>
-    -- if that fails, check by attrpath
-    (getAttrString "name" (packageName updateEnv))
-    & fmapRT (const (packageName updateEnv))
+    )
+
+-- | Look up the attribute path for a package.
+-- Tries a fast direct non-flake eval of `packageName` first (disallowing
+-- aliases so aliases still resolve via `nix-env` to their canonical attrpath).
+-- Falls back to `nix-env -qa` (preserving its resolved attrpath), and finally
+-- falls back to validating `packageName` as an attrpath directly.
+lookupAttrPath :: (MonadIO m) => UpdateEnv -> ExceptT Text m Text
+lookupAttrPath updateEnv = do
+  let pname = packageName updateEnv
+      oldVer = oldVersion updateEnv
+      expectedName = pname <> "-" <> oldVer
+  directRes <- lift $ runExceptT $ evalAttrPathCheck pname
+  case directRes of
+    Right (AttrPathCheck (Just drvName) drvVerMay)
+      | drvVerMay == Just oldVer || drvName == expectedName -> pure pname
+    _ ->
+      lookupByNixEnv expectedName
+        <|> case directRes of
+          Right (AttrPathCheck (Just _) _) -> pure pname
+          _ -> getAttrString "name" pname & fmapRT (const pname)
+  where
+    lookupByNixEnv nameAndVer =
+      proc
+        Tools.nixEnv
+        ( [ "-qa",
+            T.unpack nameAndVer,
+            "-f",
+            ".",
+            "--attr-path"
+          ]
+            <> nixCommonOptions
+        )
+        & ourReadProcess_
+        >>= (fst >>> T.words >>> tryHead "No output from nix-env")
 
 getDerivationFile :: (MonadIO m) => Text -> ExceptT Text m Text
 getDerivationFile attrPath = do
