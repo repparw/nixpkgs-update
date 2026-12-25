@@ -94,21 +94,22 @@ spec = do
                      (Build, newDrv)
                    ]
 
-    it "restores original and skips null build on non-null hash failure" do
+    it "tries null once on inconclusive fake-hash probe and keeps original error when null also fails" do
       let hashErr = "stderr did not split as expected: network timeout"
       (res, finalContents, calls) <-
-        runVendorCase nonNullDrv oldHash [Left hashErr] []
+        runVendorCase nonNullDrv oldHash [Left hashErr] [Left "nix build failed.\nnull failed"]
       res `shouldBe` Left hashErr
       finalContents `shouldBe` nonNullDrv
       calls
         `shouldBe` [ (GetVendorHash, nonNullDrv),
-                     (GetHashFromBuild, fakeDrv)
+                     (GetHashFromBuild, fakeDrv),
+                     (Build, nullDrv)
                    ]
 
-    it "falls back to a single null build on non-null to null transition" do
-      let vendoredErr = "It looks like the dependencies are already vendored. Please set `vendorHash = null;` in your derivation."
+    it "falls back to a single null build on non-null to null transition regardless of stderr wording" do
+      let deleteVendorErr = "vendor folder already exists, please set 'deleteVendor = true;' or remove it"
       (res, finalContents, calls) <-
-        runVendorCase nonNullDrv oldHash [Left vendoredErr] [Right ()]
+        runVendorCase nonNullDrv oldHash [Left deleteVendorErr] [Right ()]
       res `shouldBe` Right ()
       finalContents `shouldBe` nullDrv
       calls
@@ -127,14 +128,45 @@ spec = do
                      (Build, nullDrv)
                    ]
 
-    it "falls back to fake-hash extraction and verifying build on null to non-null transition" do
+    let mkDrvWithOther vendorHashExpr =
+          "buildGoModule {\n  pname = \"demo\";\n  vendorHash = " <> vendorHashExpr <> ";\n  other = null;\n}\n"
+        nullWithOtherDrv = mkDrvWithOther "null"
+        fakeWithOtherDrv = mkDrvWithOther ("\"" <> fakeSha256 <> "\"")
+        newWithOtherDrv = mkDrvWithOther ("\"" <> newHash <> "\"")
+
+    it "rewrites only vendorHash on null to non-null transition" do
       (res, finalContents, calls) <-
-        runVendorCase nullDrv "null" [Right newHash] [Left "nix build failed.\nvendor missing", Right ()]
+        runVendorCase nullWithOtherDrv "null" [Right newHash] [Left "nix build failed.\nvendor missing", Right ()]
       res `shouldBe` Right ()
-      finalContents `shouldBe` newDrv
+      finalContents `shouldBe` newWithOtherDrv
       calls
-        `shouldBe` [ (GetVendorHash, nullDrv),
-                     (Build, nullDrv),
-                     (GetHashFromBuild, fakeDrv),
-                     (Build, newDrv)
+        `shouldBe` [ (GetVendorHash, nullWithOtherDrv),
+                     (Build, nullWithOtherDrv),
+                     (GetHashFromBuild, fakeWithOtherDrv),
+                     (Build, newWithOtherDrv)
                    ]
+
+    it "restores original on null to non-null probe failure" do
+      let hashErr = "stderr did not split as expected: extraction failed"
+      (res, finalContents, calls) <-
+        runVendorCase nullWithOtherDrv "null" [Left hashErr] [Left "nix build failed.\nvendor missing"]
+      res `shouldBe` Left hashErr
+      finalContents `shouldBe` nullWithOtherDrv
+      calls
+        `shouldBe` [ (GetVendorHash, nullWithOtherDrv),
+                     (Build, nullWithOtherDrv),
+                     (GetHashFromBuild, fakeWithOtherDrv)
+                   ]
+
+    it "refuses ambiguous vendorHash assignments without editing or probing" do
+      let ambiguousDrv =
+            "buildGoModule {\n  vendorHash = "
+              <> oldHash
+              <> ";\n  nested = { vendorHash = "
+              <> oldHash
+              <> "; };\n}\n"
+      (res, finalContents, calls) <-
+        runVendorCase ambiguousDrv oldHash [] []
+      res `shouldSatisfy` isLeft
+      finalContents `shouldBe` ambiguousDrv
+      calls `shouldBe` [(GetVendorHash, ambiguousDrv)]
