@@ -1,8 +1,11 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE InterruptibleFFI #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 
 module Outpaths
   ( currentOutpathSet,
+    originalOutpathSet,
     currentOutpathSetUncached,
     ResultLine,
     dummyOutpathSetBefore,
@@ -10,22 +13,117 @@ module Outpaths
     packageRebuilds,
     numPackageRebuilds,
     outpathReport,
+    parseResultsBS,
+    lookupOutPathByRev,
+    lookupOutPathByRevBS,
+    cachedOutpathBytesWith,
+    writeFileAtomic,
   )
 where
 
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVarMasked)
+import qualified Control.Exception as E
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BSL
 import Data.List (sort)
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as T
+import qualified Data.Text.Encoding.Error as T
 import qualified Data.Text.IO as T
 import qualified Data.Vector as V
+import Data.Word (Word8)
+import Foreign.C.Error (throwErrnoIfMinus1Retry_)
+import Foreign.C.Types (CInt (..))
 import qualified Git
 import OurPrelude
 import qualified System.Directory
+import System.Environment (getEnvironment)
+import System.IO (hClose, openBinaryTempFile)
+import System.IO.Error (isDoesNotExistError)
+import System.IO.Temp (withTempDirectory)
+import System.IO.Unsafe (unsafePerformIO)
 import qualified System.Posix.Files as F
+import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, openFd)
+import System.Posix.Process (getProcessID)
+import System.Posix.Types (Fd (..))
 import Text.Parsec (parse)
 import Text.Parser.Char
 import Text.Parser.Combinators
 import qualified Utils
+
+foreign import ccall interruptible "sys/file.h flock"
+  c_flock :: CInt -> CInt -> IO CInt
+
+-- POSIX/BSD/Linux/Darwin flock(2) LOCK_EX constant.
+lockEx :: CInt
+lockEx = 2
+
+{-# NOINLINE localLocksVar #-}
+localLocksVar :: MVar (Map.Map FilePath (Int, MVar ()))
+localLocksVar = unsafePerformIO (newMVar Map.empty)
+
+-- Serialize concurrent threads within the same process before entering a
+-- blocking flock(2) call so non-threaded RTS green threads cannot deadlock.
+withLocalLock :: FilePath -> IO a -> IO a
+withLocalLock lockPath action =
+  E.mask \restore -> do
+    lockMVar <- modifyMVar localLocksVar \locks ->
+      case Map.lookup lockPath locks of
+        Just (waiters, mv) ->
+          let !waiters' = waiters + 1
+           in pure (Map.insert lockPath (waiters', mv) locks, mv)
+        Nothing -> do
+          mv <- newMVar ()
+          pure (Map.insert lockPath (1, mv) locks, mv)
+    let releaseRef = modifyMVar_ localLocksVar \locks ->
+          pure $ case Map.lookup lockPath locks of
+            Just (waiters, mv)
+              | waiters > 1 -> Map.insert lockPath (waiters - 1, mv) locks
+            _ -> Map.delete lockPath locks
+    ( withMVarMasked lockMVar \_ ->
+        restore action
+      )
+      `E.finally` releaseRef
+
+-- Acquire an exclusive cross-process POSIX flock on lockPath.
+-- The lock file is intentionally never unlinked to avoid the unlink-and-recreate
+-- inode race between concurrent workers.
+withFileLock :: FilePath -> IO a -> IO a
+withFileLock lockPath action =
+  withLocalLock lockPath $
+    E.bracket
+      ( openFd
+          lockPath
+          ReadWrite
+          defaultFileFlags {creat = Just 0o644, cloexec = True}
+      )
+      closeFd
+      \(Fd fd) -> do
+        throwErrnoIfMinus1Retry_ "flock" (c_flock fd lockEx)
+        action
+
+-- Write bytes to a unique temp file in dir and atomically rename over targetName.
+-- Cleans up the temp file on any error or async exception.
+writeFileAtomic :: FilePath -> FilePath -> BS.ByteString -> IO ()
+writeFileAtomic dir targetName contents = do
+  pid <- getProcessID
+  let targetPath = dir </> targetName
+      prefix = targetName <> ".tmp." <> show pid <> "."
+  E.mask \restore -> do
+    (tmpPath, handle) <- openBinaryTempFile dir prefix
+    let cleanup = do
+          hClose handle `E.catch` \(_ :: IOError) -> pure ()
+          System.Directory.removeFile tmpPath `E.catch` \e ->
+            if isDoesNotExistError e then pure () else E.throwIO e
+    restore
+      ( do
+          BS.hPut handle contents
+          hClose handle
+          F.rename tmpPath targetPath
+      )
+      `E.onException` cleanup
 
 outPathsExpr :: Text
 outPathsExpr =
@@ -96,32 +194,63 @@ in
   )
 |]
 
-outPath :: (MonadIO m) => ExceptT Text m Text
-outPath = do
-  cacheDir <- liftIO $ Utils.outpathCacheDir
-  let outpathFile = (cacheDir </> "outpaths.nix")
-  liftIO $ T.writeFile outpathFile outPathsExpr
+normalizeProcessOutput :: BSL.ByteString -> BS.ByteString
+normalizeProcessOutput rawL =
+  let raw = BSL.toStrict rawL
+   in if BS.all (< 0x80) raw
+        then raw
+        else T.encodeUtf8 (T.decodeUtf8With T.lenientDecode raw)
+
+outPathAt :: (MonadIO m) => FilePath -> ExceptT Text m BS.ByteString
+outPathAt sourceDir = do
+  cacheDir <- liftIO Utils.outpathCacheDir
+  let outpathFile = cacheDir </> "outpaths.nix"
+  liftIO $ writeFileAtomic cacheDir "outpaths.nix" (T.encodeUtf8 outPathsExpr)
   liftIO $ putStrLn "[outpaths] eval start"
-  currentDir <- liftIO $ System.Directory.getCurrentDirectory
-  result <-
-    ourReadProcessInterleaved_ $
-      proc
-        "nix-env"
-        [ "-f",
-          outpathFile,
-          "-qaP",
-          "--no-name",
-          "--out-path",
-          "--arg",
-          "path",
-          currentDir,
-          "--arg",
-          "checkMeta",
-          "true",
-          "--show-trace"
-        ]
+  config <- liftIO $ do
+    env <- getEnvironment
+    -- Evaluate from the tree being measured and shadow any existing nixpkgs
+    -- entry in NIX_PATH so an edited worktree cannot satisfy `<nixpkgs>`
+    -- lookups for the baseline revision.
+    let nixPath = case lookup "NIX_PATH" env of
+          Just existing | not (null existing) -> "nixpkgs=" <> sourceDir <> ":" <> existing
+          _ -> "nixpkgs=" <> sourceDir
+        env' = ("NIX_PATH", nixPath) : filter ((/= "NIX_PATH") . fst) env
+    pure $
+      setEnv env' $
+        setWorkingDir sourceDir $
+          proc
+            "nix-env"
+            [ "-f",
+              outpathFile,
+              "-qaP",
+              "--no-name",
+              "--out-path",
+              "--arg",
+              "path",
+              sourceDir,
+              "--arg",
+              "checkMeta",
+              "true",
+              "--show-trace"
+            ]
+  result <- normalizeProcessOutput <$> ourReadProcessInterleavedBS_ config
   liftIO $ putStrLn "[outpaths] eval end"
   pure result
+
+outPath :: (MonadIO m) => ExceptT Text m BS.ByteString
+outPath = liftIO System.Directory.getCurrentDirectory >>= outPathAt
+
+outPathAtRev :: Text -> ExceptT Text IO BS.ByteString
+outPathAtRev rev = do
+  worktreeBase <- liftIO Utils.worktreeDir
+  result <- liftIO $ withTempDirectory worktreeBase "outpaths" \tmpDir -> do
+    let baselineDir = tmpDir </> "baseline"
+    E.bracket_
+      (Git.worktreeAddDetached baselineDir rev)
+      (Git.worktreeRemove baselineDir)
+      (runExceptT $ outPathAt baselineDir)
+  hoistEither result
 
 data Outpath = Outpath
   { mayName :: Maybe Text,
@@ -129,12 +258,44 @@ data Outpath = Outpath
   }
   deriving (Eq, Ord, Show)
 
-data ResultLine = ResultLine
-  { package :: Text,
-    architecture :: Text,
-    outpaths :: Vector Outpath
-  }
+data ResultLine
+  = FastResultLine !BS.ByteString !BS.ByteString
+  | SlowResultLine !Text !Text !(Vector Outpath)
   deriving (Eq, Ord, Show)
+
+emptyResultLine :: ResultLine
+emptyResultLine = SlowResultLine "" "" (V.singleton (Outpath Nothing ""))
+
+package :: ResultLine -> Text
+package (FastResultLine attrArch _) =
+  let (prefix, _) = BS.breakEnd (== 46) attrArch
+   in if BS.null prefix
+        then ""
+        else T.decodeUtf8With T.lenientDecode (BS.init prefix)
+package (SlowResultLine pkg _ _) = pkg
+
+-- Singleflight cached outpath retrieval: lock-free read on warm hit,
+-- exclusive flock + double-checked lookup + atomic temp+rename on cold miss.
+cachedOutpathBytesWith ::
+  Text ->
+  ExceptT Text IO BS.ByteString ->
+  ExceptT Text IO BS.ByteString
+cachedOutpathBytesWith rev compute = do
+  mayOp <- lift $ lookupOutPathByRevBS rev
+  case mayOp of
+    Just paths -> pure paths
+    Nothing -> do
+      dir <- Utils.outpathCacheDir
+      let lockPath = dir </> (T.unpack rev <> ".lock")
+      res <- liftIO $ withFileLock lockPath $ runExceptT do
+        cachedAfterLock <- lift $ lookupOutPathByRevBS rev
+        case cachedAfterLock of
+          Just paths -> pure paths
+          Nothing -> do
+            paths <- compute
+            liftIO $ writeFileAtomic dir (T.unpack rev) paths
+            pure paths
+      hoistEither res
 
 -- Example query result line:
 -- testInput :: Text
@@ -143,45 +304,167 @@ data ResultLine = ResultLine
 currentOutpathSet :: (MonadIO m) => ExceptT Text m (Set ResultLine)
 currentOutpathSet = do
   rev <- Git.headRev
-  mayOp <- lift $ lookupOutPathByRev rev
-  op <- case mayOp of
-    Just paths -> pure paths
-    Nothing -> do
-      paths <- outPath
-      dir <- Utils.outpathCacheDir
-      let file = dir <> "/" <> T.unpack rev
-      liftIO $ T.writeFile file paths
-      pure paths
-  parse parseResults "outpath" op & fmapL tshow & hoistEither
+  op <- ExceptT $ liftIO $ runExceptT $ cachedOutpathBytesWith rev outPath
+  parseResultsBS op & hoistEither
+
+-- Use an unmodified checkout when the baseline is requested after an update
+-- script has edited the working tree. Cached results do not need a worktree.
+originalOutpathSet :: Text -> ExceptT Text IO (Set ResultLine)
+originalOutpathSet rev = do
+  op <- cachedOutpathBytesWith rev (outPathAtRev rev)
+  parseResultsBS op & hoistEither
 
 currentOutpathSetUncached :: (MonadIO m) => ExceptT Text m (Set ResultLine)
 currentOutpathSetUncached = do
   op <- outPath
-  parse parseResults "outpath" op & fmapL tshow & hoistEither
+  parseResultsBS op & hoistEither
+
+lookupOutPathByRevBS :: (MonadIO m) => Text -> m (Maybe BS.ByteString)
+lookupOutPathByRevBS rev = do
+  dir <- Utils.outpathCacheDir
+  let file = dir </> T.unpack rev
+  mRaw <-
+    liftIO $
+      (Just <$> BS.readFile file)
+        `E.catch` \e ->
+          if isDoesNotExistError e
+            then pure Nothing
+            else E.throwIO e
+  case mRaw of
+    Nothing -> pure Nothing
+    -- Fast path: ASCII-only cache files decode identically across ASCII,
+    -- UTF-8, and Latin-1 locales without copying through Text.
+    Just raw
+      | BS.all (< 0x80) raw -> pure (Just raw)
+      | otherwise -> Just . T.encodeUtf8 <$> liftIO (T.readFile file)
 
 lookupOutPathByRev :: (MonadIO m) => Text -> m (Maybe Text)
-lookupOutPathByRev rev = do
-  dir <- Utils.outpathCacheDir
-  let file = dir <> "/" <> T.unpack rev
-  fileExists <- liftIO $ F.fileExist file
-  case fileExists of
-    False -> return Nothing
-    True -> do
-      paths <- liftIO $ readFile file
-      return $ Just $ T.pack paths
+lookupOutPathByRev rev =
+  fmap (T.decodeUtf8With T.lenientDecode) <$> lookupOutPathByRevBS rev
 
 dummyOutpathSetBefore :: Text -> Set ResultLine
-dummyOutpathSetBefore attrPath = S.singleton (ResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath")))
+dummyOutpathSetBefore attrPath = S.singleton (canonicalizeResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath")))
 
 dummyOutpathSetAfter :: Text -> Set ResultLine
-dummyOutpathSetAfter attrPath = S.singleton (ResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath-edited")))
+dummyOutpathSetAfter attrPath = S.singleton (canonicalizeResultLine attrPath "x86-64" (V.singleton (Outpath (Just "attrPath") "fakepath-edited")))
+
+isPrintableAsciiByte :: Word8 -> Bool
+isPrintableAsciiByte b = b >= 32 && b < 127
+
+isNonSpaceAsciiByte :: Word8 -> Bool
+isNonSpaceAsciiByte b = b > 32 && b < 127
+
+isCanonicalAttrArch :: BS.ByteString -> Bool
+isCanonicalAttrArch attrArch =
+  not (BS.null attrArch)
+    && BS.head attrArch /= 46
+    && BS.last attrArch /= 46
+    && BS.all isNonSpaceAsciiByte attrArch
+    && case BS.elemIndexEnd 46 attrArch of
+      Nothing -> True
+      Just idx -> idx > 0 && BS.index attrArch (idx - 1) /= 46
+
+parseLineBS :: BS.ByteString -> Maybe ResultLine
+parseLineBS line
+  | BS.null line = Nothing
+  | otherwise =
+      let (attrArch, rest) = BS.break (== 32) line
+       in if BS.null rest || not (isCanonicalAttrArch attrArch)
+            then Nothing
+            else
+              let rawOutpaths = BS.dropWhile (== 32) rest
+               in if BS.null rawOutpaths || not (BS.all isPrintableAsciiByte rawOutpaths)
+                    then Nothing
+                    else Just $! FastResultLine attrArch rawOutpaths
+
+parseCanonicalTable :: BS.ByteString -> Maybe (Set ResultLine)
+parseCanonicalTable bs =
+  let hasTrailingNewline = BS.last bs == 10
+      body = if hasTrailingNewline then BS.init bs else bs
+   in if BS.null body
+        then Nothing
+        else do
+          baseSet <- go body S.empty
+          pure $
+            if hasTrailingNewline
+              then S.insert emptyResultLine baseSet
+              else baseSet
+  where
+    go remaining acc =
+      case BS.elemIndex 10 remaining of
+        Nothing -> do
+          line <- parseLineBS remaining
+          pure $! S.insert line acc
+        Just idx -> do
+          line <- parseLineBS (BS.take idx remaining)
+          let !acc' = S.insert line acc
+          go (BS.drop (idx + 1) remaining) acc'
+
+parseResultsBS :: BS.ByteString -> Either Text (Set ResultLine)
+parseResultsBS bs
+  | BS.null bs = Right $ S.singleton emptyResultLine
+  | otherwise =
+      case parseCanonicalTable bs of
+        Just resultSet -> Right resultSet
+        Nothing ->
+          parse parseResults "outpath" (T.decodeUtf8With T.lenientDecode bs)
+            & fmapL tshow
+
+canonicalizeResultLine :: Text -> Text -> Vector Outpath -> ResultLine
+canonicalizeResultLine pkg arch outs =
+  case (toCanonicalAttrArch pkg arch, toCanonicalRawOutpaths outs) of
+    (Just attrArch, Just rawOutpaths) -> FastResultLine attrArch rawOutpaths
+    _ -> SlowResultLine pkg arch outs
+
+toCanonicalAttrArch :: Text -> Text -> Maybe BS.ByteString
+toCanonicalAttrArch pkg arch =
+  let pkgBS = T.encodeUtf8 pkg
+      archBS = T.encodeUtf8 arch
+   in if BS.null archBS
+        || BS.elem 46 archBS
+        || not (BS.all isNonSpaceAsciiByte archBS)
+        then Nothing
+        else
+          if BS.null pkgBS
+            then Just archBS
+            else
+              if BS.head pkgBS == 46
+                || BS.last pkgBS == 46
+                || not (BS.all isNonSpaceAsciiByte pkgBS)
+                then Nothing
+                else Just (pkgBS <> "." <> archBS)
+
+toCanonicalRawOutpaths :: Vector Outpath -> Maybe BS.ByteString
+toCanonicalRawOutpaths outs
+  | V.null outs = Nothing
+  | otherwise = do
+      parts <- mapM renderOutpath (V.toList outs)
+      let joined = BS.intercalate ";" parts
+      if BS.null joined || BS.head joined == 32
+        then Nothing
+        else Just joined
+  where
+    renderOutpath (Outpath mName path) =
+      let pathBS = T.encodeUtf8 path
+       in if not (BS.all isPrintableAsciiByte pathBS) || BS.elem 59 pathBS
+            then Nothing
+            else case mName of
+              Nothing ->
+                if BS.elem 61 pathBS
+                  then Nothing
+                  else Just pathBS
+              Just name ->
+                let nameBS = T.encodeUtf8 name
+                 in if not (BS.all isPrintableAsciiByte nameBS) || BS.elem 61 nameBS
+                      then Nothing
+                      else Just (nameBS <> "=" <> pathBS)
 
 parseResults :: (CharParsing m) => m (Set ResultLine)
 parseResults = S.fromList <$> parseResultLine `sepEndBy` newline
 
 parseResultLine :: (CharParsing m) => m ResultLine
 parseResultLine =
-  ResultLine
+  canonicalizeResultLine
     <$> (T.dropWhileEnd (== '.') <$> parseAttrpath)
     <*> parseArchitecture
     <* spaces
