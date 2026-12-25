@@ -14,7 +14,6 @@ module Nix
     getHashFromBuild,
     getHashFromBuildTarget,
     getHashFromBuildTargetWith,
-    getHashFromBuildWith,
     getHomepage,
     getMaintainers,
     getPatches,
@@ -248,23 +247,7 @@ getHashFromBuildTargetWith runBuild attrPath = do
     secondSplit
 
 getHashFromBuild :: (MonadIO m) => Text -> ExceptT Text m Text
-getHashFromBuild = getHashFromBuildWith getHashFromBuildTarget
-
-getHashFromBuildWith ::
-  (Monad m) =>
-  (Text -> ExceptT Text m Text) ->
-  Text ->
-  ExceptT Text m Text
-getHashFromBuildWith runTarget attrPath =
-  tryFallback (attrPath <> ".src") $
-    tryFallback (attrPath <> ".originalSrc") $
-      runTarget attrPath
-  where
-    tryFallback target next =
-      runTarget target `catchError` \errText ->
-        if "error: Cannot build '" `T.isInfixOf` errText
-          then throwE errText
-          else next `catchError` \nextErr -> throwE (errText <> nextErr)
+getHashFromBuild = srcOrMain getHashFromBuildTarget
 
 version :: (MonadIO m) => ExceptT Text m Text
 version = ourReadProcessInterleaved_ (proc Tools.nix ["--version"])
