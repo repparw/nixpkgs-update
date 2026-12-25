@@ -170,3 +170,29 @@ spec = do
       res `shouldSatisfy` isLeft
       finalContents `shouldBe` ambiguousDrv
       calls `shouldBe` [(GetVendorHash, ambiguousDrv)]
+
+    it "fails closed on commented vendorHash with dotted vendorHash suffix without editing or probing" do
+      let commentedWithDottedDrv =
+            "buildGoModule {\n  vendorHash = /* pin */ "
+              <> oldHash
+              <> ";\n  passthru.example.vendorHash = "
+              <> oldHash
+              <> ";\n}\n"
+      (res, finalContents, calls) <-
+        runVendorCase commentedWithDottedDrv oldHash [Left "build succeeded unexpectedly"] [Right ()]
+      res `shouldSatisfy` isLeft
+      finalContents `shouldBe` commentedWithDottedDrv
+      calls `shouldBe` [(GetVendorHash, commentedWithDottedDrv)]
+
+    it "fails closed when another candidate vendorHash assignment cannot be resolved" do
+      let unresolvedWithNestedDrv =
+            "buildGoModule {\n  vendorHash = /* pin */ "
+              <> oldHash
+              <> ";\n  nested = { vendorHash = "
+              <> oldHash
+              <> "; };\n}\n"
+      (res, finalContents, calls) <-
+        runVendorCase unresolvedWithNestedDrv oldHash [Left "build succeeded unexpectedly"] [Right ()]
+      res `shouldSatisfy` isLeft
+      finalContents `shouldBe` unresolvedWithNestedDrv
+      calls `shouldBe` [(GetVendorHash, unresolvedWithNestedDrv)]

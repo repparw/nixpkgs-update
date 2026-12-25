@@ -250,49 +250,68 @@ updateVendorHash VendorHashOps {..} log derivationFile = do
           liftIO $ T.writeFile derivationFile original
           throwE hashErr
 
+data VendorHashCandidate
+  = ResolvedMatch Int Int
+  | UnresolvedCandidate
+
 replaceVendorHashExpr :: Text -> Text -> Text -> Either Text Text
 replaceVendorHashExpr oldExpr newExpr contents =
-  case findMatches 0 False contents [] of
-    [(valueStart, valueEnd)] ->
+  case findCandidates 0 False False contents [] of
+    [ResolvedMatch valueStart valueEnd] ->
       Right (T.take valueStart contents <> newExpr <> T.drop valueEnd contents)
     [] ->
       Left ("Could not find unambiguous vendorHash assignment matching " <> oldExpr)
+    [UnresolvedCandidate] ->
+      Left ("Could not resolve vendorHash assignment matching " <> oldExpr)
     _ ->
-      Left ("Found multiple vendorHash assignments matching " <> oldExpr)
+      Left ("Found multiple or unresolved vendorHash assignments matching " <> oldExpr)
   where
     isNixIdentChar c = isAlphaNum c || c == '_' || c == '\'' || c == '-'
 
-    findMatches idx prevWasIdent txt acc
+    findCandidates idx prevWasIdent prevWasDot txt acc
       | T.null txt = reverse acc
       | "#" `T.isPrefixOf` txt =
           let (comment, rest) = T.break (== '\n') txt
-           in findMatches (idx + T.length comment) False rest acc
+           in findCandidates (idx + T.length comment) False prevWasDot rest acc
       | "/*" `T.isPrefixOf` txt =
           let (comment, rest) = T.breakOn "*/" (T.drop 2 txt)
            in if "*/" `T.isPrefixOf` rest
-                then findMatches (idx + 2 + T.length comment + 2) False (T.drop 2 rest) acc
+                then findCandidates (idx + 2 + T.length comment + 2) False prevWasDot (T.drop 2 rest) acc
                 else reverse acc
       | not prevWasIdent,
         "''" `T.isPrefixOf` txt =
           let (idx', rest) = skipIndentedString (idx + 2) (T.drop 2 txt)
-           in findMatches idx' False rest acc
+           in findCandidates idx' False False rest acc
       | "\"" `T.isPrefixOf` txt =
           let (idx', rest) = skipDoubleQuotedString (idx + 1) (T.drop 1 txt)
-           in findMatches idx' False rest acc
+           in findCandidates idx' False False rest acc
       | not prevWasIdent,
-        Just (valueStart, valueEnd, afterOld) <- matchVendorHashAt idx txt =
-          findMatches valueEnd False afterOld ((valueStart, valueEnd) : acc)
+        not prevWasDot,
+        Just afterName <- matchVendorHashIdent txt =
+          case matchVendorHashAssignment idx afterName of
+            Just (valueStart, valueEnd, afterOld) ->
+              findCandidates valueEnd False False afterOld (ResolvedMatch valueStart valueEnd : acc)
+            Nothing ->
+              let acc' =
+                    if isAssignmentStart afterName
+                      then UnresolvedCandidate : acc
+                      else acc
+               in findCandidates (idx + T.length "vendorHash") True False afterName acc'
       | Just (c, rest) <- T.uncons txt =
-          findMatches (idx + 1) (isNixIdentChar c) rest acc
+          let nextPrevWasDot = if isSpace c then prevWasDot else c == '.'
+           in findCandidates (idx + 1) (isNixIdentChar c) nextPrevWasDot rest acc
       | otherwise = reverse acc
 
-    matchVendorHashAt idx txt = do
+    matchVendorHashIdent txt = do
       afterName <- T.stripPrefix "vendorHash" txt
       case T.uncons afterName of
         Just (c, _) | isNixIdentChar c -> Nothing
-        _ -> pure ()
+        _ -> Just afterName
+
+    matchVendorHashAssignment idx afterName = do
       let (ws1, afterWs1) = T.span isSpace afterName
       afterEq <- T.stripPrefix "=" afterWs1
+      when ("=" `T.isPrefixOf` afterEq) Nothing
       let (ws2, afterWs2) = T.span isSpace afterEq
       afterOld <- T.stripPrefix oldExpr afterWs2
       let (_ws3, afterWs3) = T.span isSpace afterOld
@@ -300,6 +319,24 @@ replaceVendorHashExpr oldExpr newExpr contents =
       let valueStart = idx + T.length "vendorHash" + T.length ws1 + 1 + T.length ws2
           valueEnd = valueStart + T.length oldExpr
       Just (valueStart, valueEnd, afterOld)
+
+    isAssignmentStart afterName =
+      let afterTrivia = skipNixTrivia afterName
+       in "=" `T.isPrefixOf` afterTrivia && not ("==" `T.isPrefixOf` afterTrivia)
+
+    skipNixTrivia txt
+      | "#" `T.isPrefixOf` txt =
+          let (_, rest) = T.break (== '\n') txt
+           in skipNixTrivia rest
+      | "/*" `T.isPrefixOf` txt =
+          let (_, rest) = T.breakOn "*/" (T.drop 2 txt)
+           in if "*/" `T.isPrefixOf` rest
+                then skipNixTrivia (T.drop 2 rest)
+                else T.empty
+      | Just (c, _) <- T.uncons txt,
+        isSpace c =
+          skipNixTrivia (T.dropWhile isSpace txt)
+      | otherwise = txt
 
     skipDoubleQuotedString idx txt =
       case T.uncons txt of
