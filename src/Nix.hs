@@ -39,6 +39,7 @@ module Nix
   )
 where
 
+import Control.Applicative (optional)
 import Data.Aeson (FromJSON (..), withObject, (.:), (.:?))
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BSL
@@ -138,43 +139,24 @@ positionToDerivationFile npDir pos =
   T.stripPrefix (T.pack npDir <> "/") (stripPositionLine (T.strip pos))
 
 -- Shared Nix helper prelude matching `nix eval --raw` string coercion and
--- `Utils.srcOrMain` (`p.src`, then `p.originalSrc`, then `p`) without
--- triggering uncatchable type errors or aborting sibling fields.
+-- `Utils.srcOrMain` (`p.src`, then `p.originalSrc`, then `p`). Errors
+-- outside tryEval are handled by the independent Haskell getters.
 nixMetadataHelpers :: Text
 nixMetadataHelpers =
   T.unlines
     [ "toRaw = v:",
-      "  let ev = builtins.tryEval v; in",
-      "  if !ev.success then null",
-      "  else let x = ev.value; in",
-      "    if builtins.isString x then x",
-      "    else if builtins.isPath x then",
-      "      let s = builtins.tryEval \"${x}\"; in if s.success then s.value else null",
-      "    else if builtins.isAttrs x then",
-      "      if x ? __toString then",
-      "        let",
-      "          fn = builtins.tryEval x.__toString;",
-      "          res = if fn.success && builtins.isFunction fn.value then builtins.tryEval (fn.value x) else { success = false; };",
-      "        in if res.success && builtins.isString res.value then res.value else null",
-      "      else if x ? outPath then",
-      "        let op = builtins.tryEval x.outPath; in if op.success && builtins.isString op.value then op.value else null",
-      "      else null",
-      "    else null;",
+      "  let s = builtins.tryEval \"${v}\"; in if s.success then s.value else null;",
       "tryAttr = name: s:",
       "  let evS = builtins.tryEval s; in",
       "  if evS.success && builtins.isAttrs evS.value && builtins.hasAttr name evS.value",
       "  then builtins.tryEval (builtins.getAttr name evS.value)",
       "  else { success = false; };",
-      "candidates =",
-      "  let cSrc = tryAttr \"src\" p; cOrig = tryAttr \"originalSrc\" p; in",
-      "  (if cSrc.success && builtins.isAttrs cSrc.value then [ cSrc.value ] else [ ])",
-      "  ++ (if cOrig.success && builtins.isAttrs cOrig.value then [ cOrig.value ] else [ ])",
-      "  ++ (if builtins.isAttrs p then [ p ] else [ ]);",
       "firstOf = getter:",
-      "  let go = xs:",
-      "    if xs == [ ] then null",
-      "    else let v = getter (builtins.head xs); in if v != null then v else go (builtins.tail xs);",
-      "  in go candidates;",
+      "  let from = name: let c = tryAttr name p; in",
+      "        if c.success && builtins.isAttrs c.value then getter c.value else null;",
+      "      src = from \"src\";",
+      "      orig = from \"originalSrc\";",
+      "  in if src != null then src else if orig != null then orig else getter p;",
       "getHash = s:",
       "  let d = tryAttr \"drvAttrs\" s; in",
       "  if d.success then",
@@ -224,17 +206,7 @@ postEvalApplyExpr =
       "    if m.success then",
       "      let v = tryAttr name m.value; in if v.success then toRaw v.value else null",
       "    else null;",
-      "  maintainers =",
-      "    let",
-      "      m = tryAttr \"meta\" p;",
-      "      ms = if m.success then tryAttr \"maintainers\" m.value else { success = false; };",
-      "      gh = x:",
-      "        let g = tryAttr \"github\" x; in",
-      "        if g.success && builtins.isString g.value && g.value != \"\" then \"@\" + g.value else null;",
-      "    in",
-      "    if ms.success && builtins.isList ms.value",
-      "    then builtins.concatStringsSep \" \" (builtins.filter (x: x != null) (map gh ms.value))",
-      "    else \"\";",
+      "  maintainers = (" <> maintainersExpr <> ") p;",
       "in {",
       "  hash = firstOf getHash;",
       "  srcUrl = firstOf getSrcUrl;",
@@ -300,10 +272,32 @@ nixEvalApplyJson evalOpts decoder applyFunc attrPath = do
   hoistEither (decoder stdoutBS)
 
 evalPreMetadata :: (MonadIO m) => Text -> ExceptT Text m PreEval
-evalPreMetadata = nixEvalApplyJson nixEvalOptions decodePreEval preEvalApplyExpr
+evalPreMetadata attr =
+  nixEvalApplyJson nixEvalOptions decodePreEval preEvalApplyExpr attr
+    `catchE` \_ ->
+      -- tryEval cannot catch e.g. a missing attribute in a field's value.
+      -- Nothing for position delegates file lookup to nix edit.
+      PreEval
+        <$> hasUpdateScript attr
+        <*> pure Nothing
+        <*> optional (getHash attr)
+        <*> optional (getSrcUrl attr)
+        <*> optional (getAttrString "rev" attr)
+        <*> optional (getAttrString "version" attr)
 
 evalPostMetadata :: (MonadIO m) => Text -> ExceptT Text m PostEval
-evalPostMetadata = nixEvalApplyJson nixEvalOptions decodePostEval postEvalApplyExpr
+evalPostMetadata attr =
+  nixEvalApplyJson nixEvalOptions decodePostEval postEvalApplyExpr attr
+    `catchE` \_ ->
+      PostEval
+        <$> optional (getHash attr)
+        <*> optional (getSrcUrl attr)
+        <*> optional (getAttrString "rev" attr)
+        <*> optional (getAttrString "version" attr)
+        <*> (getDescription attr <|> pure "")
+        <*> (getHomepage attr <|> pure "")
+        <*> (getChangelog attr <|> pure "")
+        <*> getMaintainers attr
 
 nixEvalExpr ::
   (MonadIO m) =>
@@ -413,9 +407,11 @@ getAttrString attr = srcOrMain (nixEvalApplyRaw ("p: p." <> attr))
 getHash :: (MonadIO m) => Text -> ExceptT Text m Text
 getHash = getAttrString "drvAttrs.outputHash"
 
+maintainersExpr :: Text
+maintainersExpr = "p: let gh = m : m.github or \"\"; nonempty = s: s != \"\"; addAt = s: \"@\"+s; in builtins.concatStringsSep \" \" (map addAt (builtins.filter nonempty (map gh p.meta.maintainers or [])))"
+
 getMaintainers :: (MonadIO m) => Text -> ExceptT Text m Text
-getMaintainers =
-  nixEvalApplyRaw "p: let gh = m : m.github or \"\"; nonempty = s: s != \"\"; addAt = s: \"@\"+s; in builtins.concatStringsSep \" \" (map addAt (builtins.filter nonempty (map gh p.meta.maintainers or [])))"
+getMaintainers = nixEvalApplyRaw maintainersExpr
 
 readNixBool :: (MonadIO m) => ExceptT Text m Text -> ExceptT Text m Bool
 readNixBool t = do

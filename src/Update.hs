@@ -278,7 +278,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       (diffAfterRewrites /= T.empty)
     lift . log $ "Diff after rewrites:\n" <> diffAfterRewrites
     updatedDerivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    postEval <- Nix.evalPostMetadata attrPath <|> pure Nix.emptyPostEval
+    postEval <- Nix.evalPostMetadata attrPath
     let newSrcUrl = fromMaybe "" (Nix.postSrcUrl postEval)
     let newHash = fromMaybe "" (Nix.postHash postEval)
     let newRev = fromMaybe "" (Nix.postRev postEval)

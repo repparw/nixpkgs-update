@@ -137,6 +137,37 @@ spec = do
         forM_ ["dup", "alias", "malformed", "conflict", "missing"] $ \name -> resolve name >>= (`shouldSatisfy` isLeft)
 
   describe "coalesced Nix eval expressions (when nix is available)" do
+    it "recovers independent fields after evaluation errors and preserves maintainer errors" do
+      let fixture =
+            T.unlines
+              [ "{ config ? {}, overlays ? [] }: {",
+                "  before = { updateScript = true; version = \"1\"; src.version = {}.missing; };",
+                "  after = { src.rev = \"unchanged\"; meta.changelog = {}.missing; };",
+                "  broken = { meta.maintainers = [ { github = throw \"invalid\"; } ]; };",
+                "  lazy = { src = { version = \"1\"; rev = \"r\"; drvAttrs = { urls = [ \"url\" ]; outputHash = \"h\"; }; }; originalSrc = {}.missing; };",
+                "}"
+              ]
+      withNixFixture fixture $ \_ -> do
+        runExceptT (Nix.evalPreMetadata "before") `shouldReturn` Right (Nix.PreEval True Nothing Nothing Nothing Nothing (Just "1"))
+        runExceptT (Nix.postRev <$> Nix.evalPostMetadata "after") `shouldReturn` Right (Just "unchanged")
+        runExceptT (Nix.evalPostMetadata "broken") >>= (`shouldSatisfy` isLeft)
+        runExceptT (Nix.evalPreMetadata "lazy") `shouldReturn` Right (Nix.PreEval False Nothing (Just "h") (Just "url") (Just "r") (Just "1"))
+
+    it "uses native Nix coercion for nested hashes, URLs, revisions and versions" do
+      let fixture =
+            T.unlines
+              [ "{ config ? {}, overlays ? [] }:",
+                "let wrap = s: { outPath.outPath = s; }; p = {",
+                "  version = \"main\"; updateScript = true;",
+                "  src = { rev.__toString = _: { outPath = \"rev\"; }; version = wrap \"1\";",
+                "          drvAttrs = { outputHash = wrap \"hash\"; urls = [ (wrap \"url\") ]; }; };",
+                "}; in { inherit p; forced = p // { meta.changelog = {}.missing; }; }"
+              ]
+          expected = Nix.PostEval (Just "hash") (Just "url") (Just "rev") (Just "1") "" "" "" ""
+      withNixFixture fixture $ \_ -> do
+        runExceptT (Nix.evalPostMetadata "p") `shouldReturn` Right expected
+        runExceptT (Nix.evalPostMetadata "forced") `shouldReturn` Right expected
+
     it "preserves srcOrMain precedence across src, originalSrc, and main" do
       let fixture =
             T.unlines
