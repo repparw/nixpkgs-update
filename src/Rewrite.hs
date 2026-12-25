@@ -143,7 +143,7 @@ rustCrateVersion log args@Args {..} = do
         oldCargoHash <- Nix.getAttrString "cargoHash" attrPath
         let fakeHash = Nix.fakeHashMatching oldCargoHash
         _ <- lift $ File.replaceIO oldCargoHash fakeHash derivationFile
-        newCargoHash <- Nix.getHashFromBuild attrPath
+        newCargoHash <- Nix.getHashFromBuildTarget attrPath
         when (oldCargoHash == newCargoHash) $ throwE ("cargo hashes equal; no update necessary: " <> oldCargoHash)
         lift . log $ "Replacing cargoHash with " <> newCargoHash
         _ <- lift $ File.replaceIO fakeHash newCargoHash derivationFile
@@ -181,7 +181,7 @@ golangModuleVersion log args@Args {..} = do
               _ <- liftIO $ T.writeFile derivationFile original
               let fakeHash = Nix.fakeHashMatching oldVendorHash
               _ <- lift $ File.replaceIO oldVendorHash ("\"" <> fakeHash <> "\"") derivationFile
-              newVendorHash <- Nix.getHashFromBuild attrPath
+              newVendorHash <- Nix.getHashFromBuildTarget attrPath
               _ <- lift $ File.replaceIO fakeHash newVendorHash derivationFile
               -- Note that on some small bumps, this may not actually change if go.sum did not
               lift . log $ "Replaced vendorHash with " <> newVendorHash
@@ -212,7 +212,7 @@ npmDepsVersion log args@Args {..} = do
         oldDepsHash <- Nix.getAttrString "npmDepsHash" attrPath
         let fakeHash = Nix.fakeHashMatching oldDepsHash
         _ <- lift $ File.replaceIO oldDepsHash fakeHash derivationFile
-        newDepsHash <- Nix.getHashFromBuild attrPath
+        newDepsHash <- Nix.getHashFromBuildTarget attrPath
         when (oldDepsHash == newDepsHash) $ throwE ("deps hashes equal; no update necessary: " <> oldDepsHash)
         lift . log $ "Replacing npmDepsHash with " <> newDepsHash
         _ <- lift $ File.replaceIO fakeHash newDepsHash derivationFile

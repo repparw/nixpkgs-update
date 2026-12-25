@@ -12,6 +12,8 @@ module Nix
     getDescription,
     getHash,
     getHashFromBuild,
+    getHashFromBuildTarget,
+    getHashFromBuildTargetWith,
     getHomepage,
     getMaintainers,
     getPatches,
@@ -28,6 +30,7 @@ module Nix
   )
 where
 
+import qualified Data.ByteString.Lazy as BSL
 import Data.Maybe (fromJust)
 import qualified Data.Text as T
 import qualified Git
@@ -216,28 +219,35 @@ fakeHashMatching oldHash =
     else "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 -- fixed-output derivation produced path '/nix/store/fg2hz90z5bc773gpsx4gfxn3l6fl66nw-source' with sha256 hash '0q1lsgc1621czrg49nmabq6am9sgxa9syxrwzlksqqr4dyzw4nmf' instead of the expected hash '0bp22mzkjy48gncj5vm9b7whzrggcbs5pd4cnb6k8jpl9j02dhdv'
-getHashFromBuild :: (MonadIO m) => Text -> ExceptT Text m Text
-getHashFromBuild =
-  srcOrMain
-    ( \attrPath -> do
-        (exitCode, _, stderr) <- buildCmd attrPath & readProcess
-        when (exitCode == ExitSuccess) $ throwE "build succeeded unexpectedly"
-        let stdErrText = bytestringToText stderr
-        let firstSplit = T.splitOn "got:    " stdErrText
-        firstSplitSecondPart <-
-          tryAt
-            ("stderr did not split as expected full stderr was: \n" <> stdErrText)
-            firstSplit
-            1
-        let secondSplit = T.splitOn "\n" firstSplitSecondPart
-        tryHead
-          ( "stderr did not split second part as expected full stderr was: \n"
-              <> stdErrText
-              <> "\nfirstSplitSecondPart:\n"
-              <> firstSplitSecondPart
-          )
-          secondSplit
+getHashFromBuildTarget :: (MonadIO m) => Text -> ExceptT Text m Text
+getHashFromBuildTarget = getHashFromBuildTargetWith (\attrPath -> buildCmd attrPath & readProcess)
+
+getHashFromBuildTargetWith ::
+  (Monad m) =>
+  (Text -> m (ExitCode, BSL.ByteString, BSL.ByteString)) ->
+  Text ->
+  ExceptT Text m Text
+getHashFromBuildTargetWith runBuild attrPath = do
+  (exitCode, _, stderr) <- lift $ runBuild attrPath
+  when (exitCode == ExitSuccess) $ throwE "build succeeded unexpectedly"
+  let stdErrText = bytestringToText stderr
+  let firstSplit = T.splitOn "got:    " stdErrText
+  firstSplitSecondPart <-
+    tryAt
+      ("stderr did not split as expected full stderr was: \n" <> stdErrText)
+      firstSplit
+      1
+  let secondSplit = T.splitOn "\n" firstSplitSecondPart
+  tryHead
+    ( "stderr did not split second part as expected full stderr was: \n"
+        <> stdErrText
+        <> "\nfirstSplitSecondPart:\n"
+        <> firstSplitSecondPart
     )
+    secondSplit
+
+getHashFromBuild :: (MonadIO m) => Text -> ExceptT Text m Text
+getHashFromBuild = srcOrMain getHashFromBuildTarget
 
 version :: (MonadIO m) => ExceptT Text m Text
 version = ourReadProcessInterleaved_ (proc Tools.nix ["--version"])
