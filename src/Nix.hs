@@ -44,6 +44,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BSL
 import Data.Char (isDigit)
 import Data.Maybe (fromJust)
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Git
 import qualified NixpkgsUpdate.Tools as Tools
@@ -336,66 +337,63 @@ assertNewerVersion updateEnv = do
             <> " "
         )
 
-data AttrPathCheck = AttrPathCheck (Maybe Text) (Maybe Text)
+data AttrPathCheck = AttrPathCheck (Maybe Text) (Maybe Text) (Maybe Text)
+  deriving (Eq)
 
 instance FromJSON AttrPathCheck where
   parseJSON = withObject "AttrPathCheck" $ \o ->
     AttrPathCheck
       <$> (fmap T.strip <$> o .:? "name")
+      <*> (fmap T.strip <$> o .:? "pname")
       <*> (fmap T.strip <$> o .:? "version")
 
-evalAttrPathCheck :: (MonadIO m) => Text -> ExceptT Text m AttrPathCheck
-evalAttrPathCheck =
+evalAttrPathCheck :: (MonadIO m) => [String] -> Text -> ExceptT Text m AttrPathCheck
+evalAttrPathCheck opts =
   nixEvalApplyJson
-    nixCommonOptions
+    opts
     (first T.pack . Aeson.eitherDecode)
     ( T.unlines
-        [ "p: let",
-          "  getStr = name:",
-          "    if builtins.isAttrs p && builtins.hasAttr name p then",
-          "      let ev = builtins.tryEval (builtins.getAttr name p); in",
-          "      if ev.success && builtins.isString ev.value then ev.value else null",
-          "    else null;",
-          "in {",
-          "  name = getStr \"name\";",
-          "  version = getStr \"version\";",
+        [ "p: {",
+          "  inherit (p) name;",
+          "  pname = p.pname or null;",
+          "  version = if p ? version && !builtins.isString p.version then throw \"invalid version\" else p.version or null;",
           "}"
         ]
     )
 
--- | Look up the attribute path for a package.
--- Tries a fast direct non-flake eval of `packageName` first (disallowing
--- aliases so aliases still resolve via `nix-env` to their canonical attrpath).
--- Falls back to `nix-env -qa` (preserving its resolved attrpath), and finally
--- falls back to validating `packageName` as an attrpath directly.
+-- | Prefer a canonical attribute only when both name and version match.
+-- nix-env parses the name part of a selector as a regular expression.
 lookupAttrPath :: (MonadIO m) => UpdateEnv -> ExceptT Text m Text
 lookupAttrPath updateEnv = do
   let pname = packageName updateEnv
       oldVer = oldVersion updateEnv
       expectedName = pname <> "-" <> oldVer
-  directRes <- lift $ runExceptT $ evalAttrPathCheck pname
-  case directRes of
-    Right (AttrPathCheck (Just drvName) drvVerMay)
-      | drvVerMay == Just oldVer || drvName == expectedName -> pure pname
-    _ ->
-      lookupByNixEnv expectedName
-        <|> case directRes of
-          Right (AttrPathCheck (Just _) _) -> pure pname
-          _ -> getAttrString "name" pname & fmapRT (const pname)
-  where
-    lookupByNixEnv nameAndVer =
-      proc
-        Tools.nixEnv
-        ( [ "-qa",
-            T.unpack nameAndVer,
-            "-f",
-            ".",
-            "--attr-path"
-          ]
-            <> nixCommonOptions
-        )
-        & ourReadProcess_
-        >>= (fst >>> T.words >>> tryHead "No output from nix-env")
+      matches (AttrPathCheck name declaredPname drvVersion) =
+        (name == Just expectedName && maybe True (== oldVer) drvVersion)
+          || (declaredPname == Just pname && drvVersion == Just oldVer)
+      escape c
+        | c `elem` ("\\.^$|?*+()[]{}" :: String) = T.pack ['\\', c]
+        | otherwise = T.singleton c
+      selector = T.concatMap escape pname <> "-" <> oldVer
+  when (T.null pname || "-" `T.isPrefixOf` pname || T.null oldVer) $
+    throwE "Invalid package name or version"
+  let verify path canonical = do
+        -- Metadata is read with aliases enabled. A conditional alias must
+        -- not silently redirect a validated canonical path to another package.
+        actual <- evalAttrPathCheck nixEvalOptions path
+        unless (matches canonical && actual == canonical) $
+          throwE ("Mismatched package at " <> path)
+        pure path
+  direct <- lift $ runExceptT $ evalAttrPathCheck nixCommonOptions pname
+  case direct of
+    Right check | matches check -> verify pname check
+    _ -> do
+      (out, _) <- ourReadProcess_ $ proc Tools.nixEnv (["-qa", T.unpack selector, "-f", ".", "--attr-path"] <> nixCommonOptions)
+      let paths = Set.fromList [path | [path, name] <- map T.words (T.lines out), name == expectedName]
+      case Set.toList paths of
+        [path] -> evalAttrPathCheck nixCommonOptions path >>= verify path
+        [] -> throwE ("No exact package match for " <> expectedName)
+        _ -> throwE ("Ambiguous package match for " <> expectedName)
 
 getDerivationFile :: (MonadIO m) => Text -> ExceptT Text m Text
 getDerivationFile attrPath = do

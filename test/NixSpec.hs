@@ -10,6 +10,7 @@ import OurPrelude
 import System.Directory (findExecutable, withCurrentDirectory)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
+import qualified Utils
 
 main :: IO ()
 main = hspec spec
@@ -113,6 +114,27 @@ spec = do
             BSL.fromStrict
               "{\"hash\":null,\"srcUrl\":null,\"rev\":null,\"version\":null,\"description\":null,\"homepage\":null,\"changelog\":null,\"maintainers\":null}"
       Nix.decodePostEval json `shouldBe` Right Nix.emptyPostEval
+
+  describe "package identity" do
+    it "escapes selectors, rejects ambiguity, and verifies direct names and versions" do
+      let fixture =
+            T.unlines
+              [ "{ config ? {}, overlays ? [] }:",
+                "let mk = name: builtins.derivation { inherit name; version = \"1.0\"; system = builtins.currentSystem; builder = \"/bin/false\"; }; in {",
+                "  plain = mk \"foo-1.0\"; plus = mk \"foo+-1.0\"; foo = mk \"unrelated-1.0\";",
+                "  first = mk \"dup-1.0\"; second = mk \"dup-1.0\";",
+                "  prefixed = (mk \"python3.13-prefixed-1.0\") // { pname = \"prefixed\"; };",
+                "  alias = if config.allowAliases or true then mk \"unrelated-1.0\" else mk \"alias-1.0\";",
+                "  malformed = (mk \"malformed-1.0\") // { version = 42; };",
+                "  conflict = (mk \"conflict-1.0\") // { version = \"9\"; };",
+                "}"
+              ]
+          resolve name = runExceptT $ Nix.lookupAttrPath (Utils.UpdateEnv name "1.0" "2" Nothing (error "unused options"))
+      withNixFixture fixture $ \_ -> do
+        resolve "prefixed" `shouldReturn` Right "prefixed"
+        resolve "foo+" `shouldReturn` Right "plus"
+        resolve "foo" `shouldReturn` Right "plain"
+        forM_ ["dup", "alias", "malformed", "conflict", "missing"] $ \name -> resolve name >>= (`shouldSatisfy` isLeft)
 
   describe "coalesced Nix eval expressions (when nix is available)" do
     it "preserves srcOrMain precedence across src, originalSrc, and main" do
