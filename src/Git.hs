@@ -9,13 +9,17 @@ module Git
     delete1,
     diff,
     diffFileNames,
+    diffRawZ,
     fetch,
     fetchIfStale,
     headRev,
+    isGitRepo,
+    objectExistsAtRev,
     push,
     nixpkgsDir,
     setupNixpkgs,
     Git.show,
+    untrackedFilesZ,
     worktreeAdd,
     worktreeRemove,
   )
@@ -96,6 +100,24 @@ diffFileNames :: (MonadIO m) => Text -> ExceptT Text m [Text]
 diffFileNames branch =
   readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only"])
     & fmapRT T.lines
+
+diffRawZ :: (MonadIO m) => Text -> ExceptT Text m BS.ByteString
+diffRawZ rev =
+  readProcessNoIndexIssue_BS (procGit ["diff", "--raw", "-z", "--no-renames", T.unpack rev])
+
+untrackedFilesZ :: (MonadIO m) => ExceptT Text m BS.ByteString
+untrackedFilesZ =
+  readProcessNoIndexIssue_BS (procGit ["ls-files", "--others", "--directory", "-z"])
+
+objectExistsAtRev :: (MonadIO m) => Text -> Text -> m Bool
+objectExistsAtRev rev relPath = liftIO $ do
+  (code, _, _) <- readProcess (procGit ["cat-file", "-e", T.unpack rev <> ":" <> T.unpack relPath])
+  pure (code == ExitSuccess)
+
+isGitRepo :: (MonadIO m) => m Bool
+isGitRepo = liftIO $ do
+  (code, out, _) <- readProcess (procGit ["rev-parse", "--is-inside-work-tree"])
+  pure (code == ExitSuccess && T.strip (bytestringToText out) == "true")
 
 staleFetchHead :: (MonadIO m) => m Bool
 staleFetchHead =
@@ -233,6 +255,20 @@ runProcessNoIndexIssue_ config = tryIOTextET go
               threadDelay 100000
               go
         ExitSuccess -> return ()
+        ExitFailure _ -> throw $ ExitCodeException code config out e
+
+readProcessNoIndexIssue_BS ::
+  (MonadIO m) => ProcessConfig () () () -> ExceptT Text m BS.ByteString
+readProcessNoIndexIssue_BS config = tryIOTextET go
+  where
+    go = do
+      (code, out, e) <- readProcess config
+      case code of
+        ExitFailure 128
+          | "index.lock" `BS.isInfixOf` BSL.toStrict e -> do
+              threadDelay 100000
+              go
+        ExitSuccess -> return $ BSL.toStrict out
         ExitFailure _ -> throw $ ExitCodeException code config out e
 
 readProcessInterleavedNoIndexIssue_ ::
