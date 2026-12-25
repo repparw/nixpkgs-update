@@ -210,7 +210,8 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
   let pr = doPR options
 
   successOrFailure <- runExceptT $ do
-    hasUpdateScript <- Nix.hasUpdateScript attrPath
+    preEval <- Nix.evalPreMetadata attrPath
+    let hasUpdateScript = Nix.preHasUpdateScript preEval
 
     existingCommitMsg <- fmap getAlt . execWriterT $
       whenBatch updateEnv do
@@ -228,7 +229,11 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     let skipOutpathBase = either Just (const Nothing) $ Skiplist.skipOutpathCalc packageName
 
-    derivationFile <- Nix.getDerivationFile attrPath
+    npDir <- liftIO Git.nixpkgsDir
+    derivationFile <-
+      case Nix.prePosition preEval >>= Nix.positionToDerivationFile npDir of
+        Just f -> pure f
+        Nothing -> Nix.getDerivationFile attrPath
     unless hasUpdateScript do
       assertNotUpdatedOn updateEnv derivationFile "master"
       assertNotUpdatedOn updateEnv derivationFile "staging"
@@ -244,10 +249,11 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
 
     -- Get the original values for diffing purposes
     derivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    oldHash <- Nix.getHash attrPath <|> pure ""
-    oldSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    oldRev <- Nix.getAttrString "rev" attrPath <|> pure ""
-    oldVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
+    let oldHashMay = Nix.preHash preEval
+    let oldHash = fromMaybe "" oldHashMay
+    let oldSrcUrl = fromMaybe "" (Nix.preSrcUrl preEval)
+    let oldRev = fromMaybe "" (Nix.preRev preEval)
+    let oldVerMay = Nix.preVersion preEval
 
     tryAssert
       "The derivation has no 'version' attribute, so do not know how to figure out the version while doing an updateScript update"
@@ -262,7 +268,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
     -- At this point, we've stashed the old derivation contents and
     -- validated that we actually should be rewriting something. Get
     -- to work processing the various rewrite functions!
-    rewriteMsgs <- Rewrite.runAll log Rewrite.Args {derivationFile = T.unpack derivationFile, ..}
+    rewriteMsgs <- Rewrite.runAll log Rewrite.Args {derivationFile = T.unpack derivationFile, oldHash = oldHashMay, ..}
     ----------------------------------------------------------------------------
 
     -- Compute the diff and get updated values
@@ -272,10 +278,11 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
       (diffAfterRewrites /= T.empty)
     lift . log $ "Diff after rewrites:\n" <> diffAfterRewrites
     updatedDerivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    newSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    newHash <- Nix.getHash attrPath <|> pure ""
-    newRev <- Nix.getAttrString "rev" attrPath <|> pure ""
-    newVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
+    postEval <- Nix.evalPostMetadata attrPath
+    let newSrcUrl = fromMaybe "" (Nix.postSrcUrl postEval)
+    let newHash = fromMaybe "" (Nix.postHash postEval)
+    let newRev = fromMaybe "" (Nix.postRev postEval)
+    let newVerMay = Nix.postVersion postEval
 
     tryAssert
       "The derivation has no 'version' attribute, so do not know how to figure out the version while doing an updateScript update"
@@ -356,7 +363,7 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
                       then "staging-nixos"
                       else "master"
               else "staging"
-    publishPackage log updateEnv' oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
+    publishPackage log updateEnv' oldSrcUrl postEval attrPath result opReport prBase rewriteMsgs (isJust existingCommitMsg)
 
   case successOrFailure of
     Left failure -> do
@@ -368,7 +375,7 @@ publishPackage ::
   (Text -> IO ()) ->
   UpdateEnv ->
   Text ->
-  Text ->
+  Nix.PostEval ->
   Text ->
   Text ->
   Text ->
@@ -376,19 +383,20 @@ publishPackage ::
   [Text] ->
   Bool ->
   ExceptT Text IO ()
-publishPackage log updateEnv oldSrcUrl newSrcUrl attrPath result opReport prBase rewriteMsgs branchExists = do
+publishPackage log updateEnv oldSrcUrl postEval attrPath result opReport prBase rewriteMsgs branchExists = do
+  let newSrcUrl = fromMaybe "" (Nix.postSrcUrl postEval)
   cacheTestInstructions <- doCache log updateEnv result
   resultCheckReport <-
     case Skiplist.checkResult (packageName updateEnv) of
       Right () -> lift $ Check.result updateEnv (T.unpack result)
       Left msg -> pure msg
-  metaDescription <- Nix.getDescription attrPath <|> return T.empty
-  metaHomepage <- Nix.getHomepage attrPath <|> return T.empty
-  metaChangelog <- Nix.getChangelog attrPath <|> return T.empty
+  let metaDescription = Nix.postDescription postEval
+  let metaHomepage = Nix.postHomepage postEval
+  let metaChangelog = Nix.postChangelog postEval
   cveRep <- liftIO $ cveReport updateEnv
   releaseUrl <- GH.releaseUrl updateEnv newSrcUrl <|> return ""
   compareUrl <- GH.compareUrl oldSrcUrl newSrcUrl <|> return ""
-  maintainers <- Nix.getMaintainers attrPath
+  let maintainers = Nix.postMaintainers postEval
   let commitMsg = commitMessage updateEnv attrPath
   Git.commit commitMsg
   commitRev <- Git.headRev

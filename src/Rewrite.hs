@@ -47,7 +47,8 @@ data Args = Args
     attrPath :: Text,
     derivationFile :: FilePath,
     derivationContents :: Text,
-    hasUpdateScript :: Bool
+    hasUpdateScript :: Bool,
+    oldHash :: Maybe Text
   }
 
 type Rewriter = (Text -> IO ()) -> Args -> ExceptT Text IO (Maybe Text)
@@ -247,11 +248,11 @@ updateScript log Args {..} = do
 srcVersionFix :: (MonadIO m) => Args -> ExceptT Text m ()
 srcVersionFix Args {..} = do
   let UpdateEnv {..} = updateEnv
-  oldHash <- Nix.getHash attrPath
+  oldHash' <- maybe (Nix.getHash attrPath) pure oldHash
   _ <- lift $ File.replaceIO oldVersion newVersion derivationFile
-  let fakeHash = Nix.fakeHashMatching oldHash
-  _ <- lift $ File.replaceIO oldHash fakeHash derivationFile
+  let fakeHash = Nix.fakeHashMatching oldHash'
+  _ <- lift $ File.replaceIO oldHash' fakeHash derivationFile
   newHash <- Nix.getHashFromBuild attrPath
-  when (oldHash == newHash) $ throwE "Hashes equal; no update necessary"
+  when (oldHash' == newHash) $ throwE "Hashes equal; no update necessary"
   _ <- lift $ File.replaceIO fakeHash newHash derivationFile
   return ()
