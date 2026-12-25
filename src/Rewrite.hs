@@ -5,8 +5,10 @@
 
 module Rewrite
   ( Args (..),
+    VendorHashOps (..),
     runAll,
     golangModuleVersion,
+    updateVendorHash,
     rustCrateVersion,
     version,
     redirectedUrls,
@@ -152,6 +154,12 @@ rustCrateVersion log args@Args {..} = do
         lift $ log "Finished updating Crate version and replacing hashes"
         return $ Just "Rust version update"
 
+data VendorHashOps m = VendorHashOps
+  { getVendorHash :: ExceptT Text m Text,
+    getVendorHashFromBuild :: ExceptT Text m Text,
+    buildVendorPackage :: ExceptT Text m ()
+  }
+
 --------------------------------------------------------------------------------
 -- Rewrite Golang packages with buildGoModule
 -- This is basically `version` above, but with a second pass to also update the
@@ -170,27 +178,61 @@ golangModuleVersion log args@Args {..} = do
         srcVersionFix args
         -- But then from there we need to do this a second time for the vendorHash!
         -- Note that explicit `null` cannot be coerced to a string by nix eval --raw
-        oldVendorHash <- Nix.getAttr "vendorHash" attrPath
-        lift . log $ "Found old vendorHash = " <> oldVendorHash
-        original <- liftIO $ T.readFile derivationFile
-        _ <- lift $ File.replaceIO oldVendorHash "null" derivationFile
-        ok <- runExceptT $ Nix.build attrPath
-        _ <-
-          if isLeft ok
-            then do
-              _ <- liftIO $ T.writeFile derivationFile original
-              let fakeHash = Nix.fakeHashMatching oldVendorHash
-              _ <- lift $ File.replaceIO oldVendorHash ("\"" <> fakeHash <> "\"") derivationFile
-              newVendorHash <- Nix.getHashFromBuild attrPath
-              _ <- lift $ File.replaceIO fakeHash newVendorHash derivationFile
-              -- Note that on some small bumps, this may not actually change if go.sum did not
-              lift . log $ "Replaced vendorHash with " <> newVendorHash
-            else do
-              lift . log $ "Set vendorHash to null"
-        -- Ensure the package actually builds and passes its tests
-        Nix.build attrPath
-        lift $ log "Finished updating vendorHash"
+        updateVendorHash
+          VendorHashOps
+            { getVendorHash = Nix.getAttr "vendorHash" attrPath,
+              getVendorHashFromBuild = Nix.getHashFromBuild attrPath,
+              buildVendorPackage = Nix.build attrPath
+            }
+          log
+          derivationFile
         return $ Just "Golang update"
+
+updateVendorHash ::
+  (MonadIO m) =>
+  VendorHashOps m ->
+  (Text -> m ()) ->
+  FilePath ->
+  ExceptT Text m ()
+updateVendorHash VendorHashOps {..} log derivationFile = do
+  oldVendorHash <- getVendorHash
+  lift . log $ "Found old vendorHash = " <> oldVendorHash
+  original <- liftIO $ T.readFile derivationFile
+  if oldVendorHash == "null"
+    then do
+      ok <- lift $ runExceptT buildVendorPackage
+      if isLeft ok
+        then do
+          liftIO $ T.writeFile derivationFile original
+          newVendorHash <- replaceWithFakeHash oldVendorHash
+          lift . log $ "Replaced vendorHash with " <> newVendorHash
+          -- Ensure the package actually builds and passes its tests
+          buildVendorPackage
+        else lift . log $ "Set vendorHash to null"
+    else do
+      hashResult <- lift $ runExceptT $ replaceWithFakeHash oldVendorHash
+      case hashResult of
+        Right newVendorHash -> do
+          lift . log $ "Replaced vendorHash with " <> newVendorHash
+          -- Ensure the package actually builds and passes its tests
+          buildVendorPackage
+        Left hashErr -> do
+          liftIO $ T.writeFile derivationFile original
+          if "vendorHash = null" `T.isInfixOf` hashErr
+            then do
+              _ <- lift $ File.replaceIO oldVendorHash "null" derivationFile
+              buildVendorPackage
+              lift . log $ "Set vendorHash to null"
+            else throwE hashErr
+  lift $ log "Finished updating vendorHash"
+  where
+    replaceWithFakeHash oldVendorHash = do
+      let fakeHash = Nix.fakeHashMatching oldVendorHash
+      _ <- lift $ File.replaceIO oldVendorHash ("\"" <> fakeHash <> "\"") derivationFile
+      newVendorHash <- getVendorHashFromBuild
+      _ <- lift $ File.replaceIO fakeHash newVendorHash derivationFile
+      -- Note that on some small bumps, this may not actually change if go.sum did not
+      return newVendorHash
 
 --------------------------------------------------------------------------------
 -- Rewrite NPM packages with buildNpmPackage
