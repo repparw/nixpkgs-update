@@ -24,15 +24,16 @@ fakeSha256 = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 runVendorCase ::
   Text ->
-  Text ->
+  [Either Text Text] ->
   [Either Text Text] ->
   [Either Text ()] ->
   IO (Either Text (), Text, [(VendorOp, Text)])
-runVendorCase initialContents oldHash hashResponses buildResponses =
+runVendorCase initialContents vendorHashResponses hashResponses buildResponses =
   withSystemTempDirectory "rewrite-spec" $ \dir -> do
     let drvFile = dir </> "default.nix"
     T.writeFile drvFile initialContents
     callsRef <- newIORef []
+    vendorHashRef <- newIORef vendorHashResponses
     hashRef <- newIORef hashResponses
     buildRef <- newIORef buildResponses
     let record op = do
@@ -49,7 +50,7 @@ runVendorCase initialContents oldHash hashResponses buildResponses =
           Rewrite.VendorHashOps
             { Rewrite.getVendorHash = do
                 record GetVendorHash
-                return oldHash,
+                pop vendorHashRef "getVendorHash",
               Rewrite.getVendorHashFromBuild = do
                 record GetHashFromBuild
                 pop hashRef "getHashFromBuild",
@@ -66,30 +67,33 @@ spec :: Spec
 spec = do
   describe "updateVendorHash" do
     let oldHash = "\"sha256-oldHash000000000000000000000000000000000=\""
+        fakeHashExpr = "\"" <> fakeSha256 <> "\""
         newHash = "sha256-newHash000000000000000000000000000000000="
         nonNullDrv = mkDrv oldHash
-        fakeDrv = mkDrv ("\"" <> fakeSha256 <> "\"")
+        fakeDrv = mkDrv fakeHashExpr
         newDrv = mkDrv ("\"" <> newHash <> "\"")
         nullDrv = mkDrv "null"
 
     it "handles non-null pass without a speculative null build" do
       (res, finalContents, calls) <-
-        runVendorCase nonNullDrv oldHash [Right newHash] [Right ()]
+        runVendorCase nonNullDrv [Right oldHash, Right fakeHashExpr] [Right newHash] [Right ()]
       res `shouldBe` Right ()
       finalContents `shouldBe` newDrv
       calls
         `shouldBe` [ (GetVendorHash, nonNullDrv),
+                     (GetVendorHash, fakeDrv),
                      (GetHashFromBuild, fakeDrv),
                      (Build, newDrv)
                    ]
 
     it "handles non-null build failure without a speculative null build" do
       (res, finalContents, calls) <-
-        runVendorCase nonNullDrv oldHash [Right newHash] [Left "nix build failed.\nboom"]
+        runVendorCase nonNullDrv [Right oldHash, Right fakeHashExpr] [Right newHash] [Left "nix build failed.\nboom"]
       res `shouldBe` Left "nix build failed.\nboom"
       finalContents `shouldBe` newDrv
       calls
         `shouldBe` [ (GetVendorHash, nonNullDrv),
+                     (GetVendorHash, fakeDrv),
                      (GetHashFromBuild, fakeDrv),
                      (Build, newDrv)
                    ]
@@ -97,11 +101,12 @@ spec = do
     it "tries null once on inconclusive fake-hash probe and keeps original error when null also fails" do
       let hashErr = "stderr did not split as expected: network timeout"
       (res, finalContents, calls) <-
-        runVendorCase nonNullDrv oldHash [Left hashErr] [Left "nix build failed.\nnull failed"]
+        runVendorCase nonNullDrv [Right oldHash, Right fakeHashExpr] [Left hashErr] [Left "nix build failed.\nnull failed"]
       res `shouldBe` Left hashErr
       finalContents `shouldBe` nonNullDrv
       calls
         `shouldBe` [ (GetVendorHash, nonNullDrv),
+                     (GetVendorHash, fakeDrv),
                      (GetHashFromBuild, fakeDrv),
                      (Build, nullDrv)
                    ]
@@ -109,18 +114,19 @@ spec = do
     it "falls back to a single null build on non-null to null transition regardless of stderr wording" do
       let deleteVendorErr = "vendor folder already exists, please set 'deleteVendor = true;' or remove it"
       (res, finalContents, calls) <-
-        runVendorCase nonNullDrv oldHash [Left deleteVendorErr] [Right ()]
+        runVendorCase nonNullDrv [Right oldHash, Right fakeHashExpr] [Left deleteVendorErr] [Right ()]
       res `shouldBe` Right ()
       finalContents `shouldBe` nullDrv
       calls
         `shouldBe` [ (GetVendorHash, nonNullDrv),
+                     (GetVendorHash, fakeDrv),
                      (GetHashFromBuild, fakeDrv),
                      (Build, nullDrv)
                    ]
 
     it "runs a single build on null pass" do
       (res, finalContents, calls) <-
-        runVendorCase nullDrv "null" [] [Right ()]
+        runVendorCase nullDrv [Right "null"] [] [Right ()]
       res `shouldBe` Right ()
       finalContents `shouldBe` nullDrv
       calls
@@ -131,17 +137,18 @@ spec = do
     let mkDrvWithOther vendorHashExpr =
           "buildGoModule {\n  pname = \"demo\";\n  vendorHash = " <> vendorHashExpr <> ";\n  other = null;\n}\n"
         nullWithOtherDrv = mkDrvWithOther "null"
-        fakeWithOtherDrv = mkDrvWithOther ("\"" <> fakeSha256 <> "\"")
+        fakeWithOtherDrv = mkDrvWithOther fakeHashExpr
         newWithOtherDrv = mkDrvWithOther ("\"" <> newHash <> "\"")
 
     it "rewrites only vendorHash on null to non-null transition" do
       (res, finalContents, calls) <-
-        runVendorCase nullWithOtherDrv "null" [Right newHash] [Left "nix build failed.\nvendor missing", Right ()]
+        runVendorCase nullWithOtherDrv [Right "null", Right fakeHashExpr] [Right newHash] [Left "nix build failed.\nvendor missing", Right ()]
       res `shouldBe` Right ()
       finalContents `shouldBe` newWithOtherDrv
       calls
         `shouldBe` [ (GetVendorHash, nullWithOtherDrv),
                      (Build, nullWithOtherDrv),
+                     (GetVendorHash, fakeWithOtherDrv),
                      (GetHashFromBuild, fakeWithOtherDrv),
                      (Build, newWithOtherDrv)
                    ]
@@ -149,12 +156,13 @@ spec = do
     it "restores original on null to non-null probe failure" do
       let hashErr = "stderr did not split as expected: extraction failed"
       (res, finalContents, calls) <-
-        runVendorCase nullWithOtherDrv "null" [Left hashErr] [Left "nix build failed.\nvendor missing"]
+        runVendorCase nullWithOtherDrv [Right "null", Right fakeHashExpr] [Left hashErr] [Left "nix build failed.\nvendor missing"]
       res `shouldBe` Left hashErr
       finalContents `shouldBe` nullWithOtherDrv
       calls
         `shouldBe` [ (GetVendorHash, nullWithOtherDrv),
                      (Build, nullWithOtherDrv),
+                     (GetVendorHash, fakeWithOtherDrv),
                      (GetHashFromBuild, fakeWithOtherDrv)
                    ]
 
@@ -166,7 +174,7 @@ spec = do
               <> oldHash
               <> "; };\n}\n"
       (res, finalContents, calls) <-
-        runVendorCase ambiguousDrv oldHash [] []
+        runVendorCase ambiguousDrv [Right oldHash] [] []
       res `shouldSatisfy` isLeft
       finalContents `shouldBe` ambiguousDrv
       calls `shouldBe` [(GetVendorHash, ambiguousDrv)]
@@ -179,7 +187,7 @@ spec = do
               <> oldHash
               <> ";\n}\n"
       (res, finalContents, calls) <-
-        runVendorCase commentedWithDottedDrv oldHash [Left "build succeeded unexpectedly"] [Right ()]
+        runVendorCase commentedWithDottedDrv [Right oldHash] [Left "build succeeded unexpectedly"] [Right ()]
       res `shouldSatisfy` isLeft
       finalContents `shouldBe` commentedWithDottedDrv
       calls `shouldBe` [(GetVendorHash, commentedWithDottedDrv)]
@@ -192,7 +200,39 @@ spec = do
               <> oldHash
               <> "; };\n}\n"
       (res, finalContents, calls) <-
-        runVendorCase unresolvedWithNestedDrv oldHash [Left "build succeeded unexpectedly"] [Right ()]
+        runVendorCase unresolvedWithNestedDrv [Right oldHash] [Left "build succeeded unexpectedly"] [Right ()]
       res `shouldSatisfy` isLeft
       finalContents `shouldBe` unresolvedWithNestedDrv
       calls `shouldBe` [(GetVendorHash, unresolvedWithNestedDrv)]
+
+    it "restores original and fails before probing when package vendorHash is unchanged after fake-hash write" do
+      let quotedKeyDrv =
+            "buildGoModule {\n  \"vendorHash\" = "
+              <> oldHash
+              <> ";\n  passthru.example = { vendorHash = "
+              <> oldHash
+              <> "; };\n}\n"
+          redirectedFakeDrv =
+            "buildGoModule {\n  \"vendorHash\" = "
+              <> oldHash
+              <> ";\n  passthru.example = { vendorHash = "
+              <> fakeHashExpr
+              <> "; };\n}\n"
+      (res, finalContents, calls) <-
+        runVendorCase quotedKeyDrv [Right oldHash, Right oldHash] [Left "build succeeded unexpectedly"] [Right ()]
+      res `shouldSatisfy` isLeft
+      finalContents `shouldBe` quotedKeyDrv
+      calls
+        `shouldBe` [ (GetVendorHash, quotedKeyDrv),
+                     (GetVendorHash, redirectedFakeDrv)
+                   ]
+
+    it "restores original and fails before probing when reading vendorHash after fake-hash write fails" do
+      (res, finalContents, calls) <-
+        runVendorCase nonNullDrv [Right oldHash, Left "nix eval failed"] [Left "build succeeded unexpectedly"] [Right ()]
+      res `shouldSatisfy` isLeft
+      finalContents `shouldBe` nonNullDrv
+      calls
+        `shouldBe` [ (GetVendorHash, nonNullDrv),
+                     (GetVendorHash, fakeDrv)
+                   ]

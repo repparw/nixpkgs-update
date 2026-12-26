@@ -211,8 +211,7 @@ updateVendorHash VendorHashOps {..} log derivationFile = do
           buildVendorPackage
         else lift . log $ "Set vendorHash to null"
     else do
-      fakeContents <- replaceVendorHashExprE oldVendorHash (quoteHash (Nix.fakeHashMatching oldVendorHash)) original
-      liftIO $ T.writeFile derivationFile fakeContents
+      writeAndVerifyFakeHash original oldVendorHash
       hashResult <- lift $ runExceptT getVendorHashFromBuild
       case hashResult of
         Right newVendorHash -> do
@@ -236,9 +235,27 @@ updateVendorHash VendorHashOps {..} log derivationFile = do
     quoteHash h = "\"" <> h <> "\""
     replaceVendorHashExprE oldExpr newExpr contents =
       ExceptT . pure $ replaceVendorHashExpr oldExpr newExpr contents
-    probeFakeHash original oldVendorHash = do
-      fakeContents <- replaceVendorHashExprE oldVendorHash (quoteHash (Nix.fakeHashMatching oldVendorHash)) original
+    writeAndVerifyFakeHash original oldVendorHash = do
+      let fakeHashExpr = quoteHash (Nix.fakeHashMatching oldVendorHash)
+      fakeContents <- replaceVendorHashExprE oldVendorHash fakeHashExpr original
       liftIO $ T.writeFile derivationFile fakeContents
+      verifiedResult <- lift $ runExceptT getVendorHash
+      case verifiedResult of
+        Left verifyErr -> do
+          liftIO $ T.writeFile derivationFile original
+          throwE ("Failed to verify fake vendorHash: " <> verifyErr)
+        Right verifiedVendorHash
+          | verifiedVendorHash /= fakeHashExpr -> do
+              liftIO $ T.writeFile derivationFile original
+              throwE
+                ( "Writing fake vendorHash did not update package vendorHash: expected "
+                    <> fakeHashExpr
+                    <> ", got "
+                    <> verifiedVendorHash
+                )
+          | otherwise -> return ()
+    probeFakeHash original oldVendorHash = do
+      writeAndVerifyFakeHash original oldVendorHash
       hashResult <- lift $ runExceptT getVendorHashFromBuild
       case hashResult of
         Right newVendorHash -> do
