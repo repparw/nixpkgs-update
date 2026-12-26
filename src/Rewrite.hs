@@ -181,7 +181,7 @@ golangModuleVersion log args@Args {..} = do
         -- Note that explicit `null` cannot be coerced to a string by nix eval --raw
         updateVendorHash
           VendorHashOps
-            { getVendorHash = Nix.getAttr "vendorHash" attrPath,
+            { getVendorHash = Nix.getPackageAttr "vendorHash" attrPath,
               getVendorHashFromBuild = Nix.getHashFromBuild attrPath,
               buildVendorPackage = Nix.build attrPath
             }
