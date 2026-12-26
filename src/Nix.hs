@@ -90,26 +90,9 @@ assertNewerVersion updateEnv = do
             <> " "
         )
 
--- This is extremely slow but gives us the best results we know of
 lookupAttrPath :: (MonadIO m) => UpdateEnv -> ExceptT Text m Text
 lookupAttrPath updateEnv =
-  -- lookup attrpath by nix-env
-  ( proc
-      Tools.nix
-      ( [ "-qa",
-          (packageName updateEnv <> "-" <> oldVersion updateEnv) & T.unpack,
-          "-f",
-          ".",
-          "--attr-path"
-        ]
-          <> nixCommonOptions
-      )
-      & ourReadProcess_
-      >>= (fst >>> T.words >>> tryHead "No output from nix-env")
-  )
-    <|>
-    -- if that fails, check by attrpath
-    (getAttrString "name" (packageName updateEnv))
+  nixEvalApplyRaw "p: p.name" (packageName updateEnv)
     & fmapRT (const (packageName updateEnv))
 
 getDerivationFile :: (MonadIO m) => Text -> ExceptT Text m Text
