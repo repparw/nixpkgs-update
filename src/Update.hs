@@ -243,10 +243,14 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
         else return $ Outpaths.dummyOutpathSetBefore attrPath
 
     -- Get the original values for diffing purposes
+    let lookupUnlessUpdateScript action =
+          if hasUpdateScript
+            then pure ""
+            else action <|> pure ""
     derivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
-    oldHash <- Nix.getHash attrPath <|> pure ""
+    oldHash <- lookupUnlessUpdateScript $ Nix.getHash attrPath
     oldSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    oldRev <- Nix.getAttrString "rev" attrPath <|> pure ""
+    oldRev <- lookupUnlessUpdateScript $ Nix.getAttrString "rev" attrPath
     oldVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
 
     tryAssert
@@ -273,8 +277,8 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
     lift . log $ "Diff after rewrites:\n" <> diffAfterRewrites
     updatedDerivationContents <- liftIO $ T.readFile $ T.unpack derivationFile
     newSrcUrl <- Nix.getSrcUrl attrPath <|> pure ""
-    newHash <- Nix.getHash attrPath <|> pure ""
-    newRev <- Nix.getAttrString "rev" attrPath <|> pure ""
+    newHash <- lookupUnlessUpdateScript $ Nix.getHash attrPath
+    newRev <- lookupUnlessUpdateScript $ Nix.getAttrString "rev" attrPath
     newVerMay <- rightMay `fmapRT` (lift $ runExceptT $ Nix.getAttrString "version" attrPath)
 
     tryAssert
