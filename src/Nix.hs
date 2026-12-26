@@ -14,6 +14,7 @@ module Nix
     getHashFromBuild,
     getHomepage,
     getMaintainers,
+    getPackageAttr,
     getPatches,
     getSrcUrl,
     hasPatchNamed,
@@ -123,6 +124,9 @@ getDerivationFile attrPath = do
 -- getAttr "cargoHash" "ripgrep" -> 0lwz661rbm7kwkd6mallxym1pz8ynda5f03ynjfd16vrazy2dj21
 getAttr :: (MonadIO m) => Text -> Text -> ExceptT Text m Text
 getAttr attr = srcOrMain (nixEvalApply ("p: p." <> attr))
+
+getPackageAttr :: (MonadIO m) => Text -> Text -> ExceptT Text m Text
+getPackageAttr attr = nixEvalApply ("p: p." <> attr)
 
 getAttrString :: (MonadIO m) => Text -> Text -> ExceptT Text m Text
 getAttrString attr = srcOrMain (nixEvalApplyRaw ("p: p." <> attr))

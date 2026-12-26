@@ -5,14 +5,17 @@
 
 module Rewrite
   ( Args (..),
+    VendorHashOps (..),
     runAll,
     golangModuleVersion,
+    updateVendorHash,
     rustCrateVersion,
     version,
     redirectedUrls,
   )
 where
 
+import Data.Char (isAlphaNum, isSpace)
 import qualified Data.Text as T
 import Data.Text.Encoding as T
 import Data.Text.Encoding.Error as T
@@ -152,6 +155,12 @@ rustCrateVersion log args@Args {..} = do
         lift $ log "Finished updating Crate version and replacing hashes"
         return $ Just "Rust version update"
 
+data VendorHashOps m = VendorHashOps
+  { getVendorHash :: ExceptT Text m Text,
+    getVendorHashFromBuild :: ExceptT Text m Text,
+    buildVendorPackage :: ExceptT Text m ()
+  }
+
 --------------------------------------------------------------------------------
 -- Rewrite Golang packages with buildGoModule
 -- This is basically `version` above, but with a second pass to also update the
@@ -170,27 +179,207 @@ golangModuleVersion log args@Args {..} = do
         srcVersionFix args
         -- But then from there we need to do this a second time for the vendorHash!
         -- Note that explicit `null` cannot be coerced to a string by nix eval --raw
-        oldVendorHash <- Nix.getAttr "vendorHash" attrPath
-        lift . log $ "Found old vendorHash = " <> oldVendorHash
-        original <- liftIO $ T.readFile derivationFile
-        _ <- lift $ File.replaceIO oldVendorHash "null" derivationFile
-        ok <- runExceptT $ Nix.build attrPath
-        _ <-
-          if isLeft ok
-            then do
-              _ <- liftIO $ T.writeFile derivationFile original
-              let fakeHash = Nix.fakeHashMatching oldVendorHash
-              _ <- lift $ File.replaceIO oldVendorHash ("\"" <> fakeHash <> "\"") derivationFile
-              newVendorHash <- Nix.getHashFromBuild attrPath
-              _ <- lift $ File.replaceIO fakeHash newVendorHash derivationFile
-              -- Note that on some small bumps, this may not actually change if go.sum did not
-              lift . log $ "Replaced vendorHash with " <> newVendorHash
-            else do
-              lift . log $ "Set vendorHash to null"
-        -- Ensure the package actually builds and passes its tests
-        Nix.build attrPath
-        lift $ log "Finished updating vendorHash"
+        updateVendorHash
+          VendorHashOps
+            { getVendorHash = Nix.getPackageAttr "vendorHash" attrPath,
+              getVendorHashFromBuild = Nix.getHashFromBuild attrPath,
+              buildVendorPackage = Nix.build attrPath
+            }
+          log
+          derivationFile
         return $ Just "Golang update"
+
+updateVendorHash ::
+  (MonadIO m) =>
+  VendorHashOps m ->
+  (Text -> m ()) ->
+  FilePath ->
+  ExceptT Text m ()
+updateVendorHash VendorHashOps {..} log derivationFile = do
+  oldVendorHash <- getVendorHash
+  lift . log $ "Found old vendorHash = " <> oldVendorHash
+  original <- liftIO $ T.readFile derivationFile
+  if oldVendorHash == "null"
+    then do
+      ok <- lift $ runExceptT buildVendorPackage
+      if isLeft ok
+        then do
+          liftIO $ T.writeFile derivationFile original
+          newVendorHash <- probeFakeHash original oldVendorHash
+          lift . log $ "Replaced vendorHash with " <> newVendorHash
+          -- Ensure the package actually builds and passes its tests
+          buildVendorPackage
+        else lift . log $ "Set vendorHash to null"
+    else do
+      writeAndVerifyFakeHash original oldVendorHash
+      hashResult <- lift $ runExceptT getVendorHashFromBuild
+      case hashResult of
+        Right newVendorHash -> do
+          newContents <- replaceVendorHashExprE oldVendorHash (quoteHash newVendorHash) original
+          liftIO $ T.writeFile derivationFile newContents
+          lift . log $ "Replaced vendorHash with " <> newVendorHash
+          -- Ensure the package actually builds and passes its tests
+          buildVendorPackage
+        Left hashErr -> do
+          liftIO $ T.writeFile derivationFile original
+          nullContents <- replaceVendorHashExprE oldVendorHash "null" original
+          liftIO $ T.writeFile derivationFile nullContents
+          nullBuildResult <- lift $ runExceptT buildVendorPackage
+          case nullBuildResult of
+            Right () -> lift . log $ "Set vendorHash to null"
+            Left _ -> do
+              liftIO $ T.writeFile derivationFile original
+              throwE hashErr
+  lift $ log "Finished updating vendorHash"
+  where
+    quoteHash h = "\"" <> h <> "\""
+    replaceVendorHashExprE oldExpr newExpr contents =
+      ExceptT . pure $ replaceVendorHashExpr oldExpr newExpr contents
+    writeAndVerifyFakeHash original oldVendorHash = do
+      let fakeHashExpr = quoteHash (Nix.fakeHashMatching oldVendorHash)
+      fakeContents <- replaceVendorHashExprE oldVendorHash fakeHashExpr original
+      liftIO $ T.writeFile derivationFile fakeContents
+      verifiedResult <- lift $ runExceptT getVendorHash
+      case verifiedResult of
+        Left verifyErr -> do
+          liftIO $ T.writeFile derivationFile original
+          throwE ("Failed to verify fake vendorHash: " <> verifyErr)
+        Right verifiedVendorHash
+          | verifiedVendorHash /= fakeHashExpr -> do
+              liftIO $ T.writeFile derivationFile original
+              throwE
+                ( "Writing fake vendorHash did not update package vendorHash: expected "
+                    <> fakeHashExpr
+                    <> ", got "
+                    <> verifiedVendorHash
+                )
+          | otherwise -> return ()
+    probeFakeHash original oldVendorHash = do
+      writeAndVerifyFakeHash original oldVendorHash
+      hashResult <- lift $ runExceptT getVendorHashFromBuild
+      case hashResult of
+        Right newVendorHash -> do
+          newContents <- replaceVendorHashExprE oldVendorHash (quoteHash newVendorHash) original
+          liftIO $ T.writeFile derivationFile newContents
+          -- Note that on some small bumps, this may not actually change if go.sum did not
+          return newVendorHash
+        Left hashErr -> do
+          liftIO $ T.writeFile derivationFile original
+          throwE hashErr
+
+data VendorHashCandidate
+  = ResolvedMatch Int Int
+  | UnresolvedCandidate
+
+replaceVendorHashExpr :: Text -> Text -> Text -> Either Text Text
+replaceVendorHashExpr oldExpr newExpr contents =
+  case findCandidates 0 False False contents [] of
+    [ResolvedMatch valueStart valueEnd] ->
+      Right (T.take valueStart contents <> newExpr <> T.drop valueEnd contents)
+    [] ->
+      Left ("Could not find unambiguous vendorHash assignment matching " <> oldExpr)
+    [UnresolvedCandidate] ->
+      Left ("Could not resolve vendorHash assignment matching " <> oldExpr)
+    _ ->
+      Left ("Found multiple or unresolved vendorHash assignments matching " <> oldExpr)
+  where
+    isNixIdentChar c = isAlphaNum c || c == '_' || c == '\'' || c == '-'
+
+    findCandidates idx prevWasIdent prevWasDot txt acc
+      | T.null txt = reverse acc
+      | "#" `T.isPrefixOf` txt =
+          let (comment, rest) = T.break (== '\n') txt
+           in findCandidates (idx + T.length comment) False prevWasDot rest acc
+      | "/*" `T.isPrefixOf` txt =
+          let (comment, rest) = T.breakOn "*/" (T.drop 2 txt)
+           in if "*/" `T.isPrefixOf` rest
+                then findCandidates (idx + 2 + T.length comment + 2) False prevWasDot (T.drop 2 rest) acc
+                else reverse acc
+      | not prevWasIdent,
+        "''" `T.isPrefixOf` txt =
+          let (idx', rest) = skipIndentedString (idx + 2) (T.drop 2 txt)
+           in findCandidates idx' False False rest acc
+      | "\"" `T.isPrefixOf` txt =
+          let (idx', rest) = skipDoubleQuotedString (idx + 1) (T.drop 1 txt)
+           in findCandidates idx' False False rest acc
+      | not prevWasIdent,
+        not prevWasDot,
+        Just afterName <- matchVendorHashIdent txt =
+          case matchVendorHashAssignment idx afterName of
+            Just (valueStart, valueEnd, afterOld) ->
+              findCandidates valueEnd False False afterOld (ResolvedMatch valueStart valueEnd : acc)
+            Nothing ->
+              let acc' =
+                    if isAssignmentStart afterName
+                      then UnresolvedCandidate : acc
+                      else acc
+               in findCandidates (idx + T.length "vendorHash") True False afterName acc'
+      | Just (c, rest) <- T.uncons txt =
+          let nextPrevWasDot = if isSpace c then prevWasDot else c == '.'
+           in findCandidates (idx + 1) (isNixIdentChar c) nextPrevWasDot rest acc
+      | otherwise = reverse acc
+
+    matchVendorHashIdent txt = do
+      afterName <- T.stripPrefix "vendorHash" txt
+      case T.uncons afterName of
+        Just (c, _) | isNixIdentChar c -> Nothing
+        _ -> Just afterName
+
+    matchVendorHashAssignment idx afterName = do
+      let (ws1, afterWs1) = T.span isSpace afterName
+      afterEq <- T.stripPrefix "=" afterWs1
+      when ("=" `T.isPrefixOf` afterEq) Nothing
+      let (ws2, afterWs2) = T.span isSpace afterEq
+      afterOld <- T.stripPrefix oldExpr afterWs2
+      let (_ws3, afterWs3) = T.span isSpace afterOld
+      _ <- T.stripPrefix ";" afterWs3
+      let valueStart = idx + T.length "vendorHash" + T.length ws1 + 1 + T.length ws2
+          valueEnd = valueStart + T.length oldExpr
+      Just (valueStart, valueEnd, afterOld)
+
+    isAssignmentStart afterName =
+      let afterTrivia = skipNixTrivia afterName
+       in "=" `T.isPrefixOf` afterTrivia && not ("==" `T.isPrefixOf` afterTrivia)
+
+    skipNixTrivia txt
+      | "#" `T.isPrefixOf` txt =
+          let (_, rest) = T.break (== '\n') txt
+           in skipNixTrivia rest
+      | "/*" `T.isPrefixOf` txt =
+          let (_, rest) = T.breakOn "*/" (T.drop 2 txt)
+           in if "*/" `T.isPrefixOf` rest
+                then skipNixTrivia (T.drop 2 rest)
+                else T.empty
+      | Just (c, _) <- T.uncons txt,
+        isSpace c =
+          skipNixTrivia (T.dropWhile isSpace txt)
+      | otherwise = txt
+
+    skipDoubleQuotedString idx txt =
+      case T.uncons txt of
+        Nothing -> (idx, T.empty)
+        Just ('\\', rest) ->
+          case T.uncons rest of
+            Just (_, rest') -> skipDoubleQuotedString (idx + 2) rest'
+            Nothing -> (idx + 1, T.empty)
+        Just ('"', rest) -> (idx + 1, rest)
+        Just (_, rest) -> skipDoubleQuotedString (idx + 1) rest
+
+    skipIndentedString idx txt =
+      case T.stripPrefix "''" txt of
+        Just rest ->
+          case T.uncons rest of
+            Just (c, rest')
+              | c == '\'' || c == '$' -> skipIndentedString (idx + 3) rest'
+              | c == '\\' ->
+                  case T.uncons rest' of
+                    Just (_, rest'') -> skipIndentedString (idx + 4) rest''
+                    Nothing -> (idx + 3, T.empty)
+            _ -> (idx + 2, rest)
+        Nothing ->
+          case T.uncons txt of
+            Just (_, rest) -> skipIndentedString (idx + 1) rest
+            Nothing -> (idx, T.empty)
 
 --------------------------------------------------------------------------------
 -- Rewrite NPM packages with buildNpmPackage
