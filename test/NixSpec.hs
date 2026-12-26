@@ -61,8 +61,24 @@ withTestFlake action =
           "      name = \"pkgBrokenSrc-1.0\";",
           "      src = throw \"src must not be evaluated\";",
           "    };",
+          "    pkgThrowingNameWithSrc = {",
+          "      name = throw \"unavailable\";",
+          "      src = {",
+          "        name = \"source\";",
+          "        drvAttrs.urls = [ \"https://github.com/example/test/archive/v1.tar.gz\" ];",
+          "      };",
+          "    };",
           "    pkgAttrSetWithSrcNoName = {",
-          "      src = { name = \"source\"; };",
+          "      src = {",
+          "        name = \"source\";",
+          "        drvAttrs.urls = [ \"https://github.com/example/no-name/archive/v1.tar.gz\" ];",
+          "      };",
+          "    };",
+          "    pkgOriginalSrcOnly = {",
+          "      originalSrc = {",
+          "        name = \"source\";",
+          "        drvAttrs.urls = [ \"https://github.com/example/orig-src/archive/v1.tar.gz\" ];",
+          "      };",
           "    };",
           "    otherAttr = {",
           "      name = \"realPkgMismatch-1.0\";",
@@ -79,24 +95,29 @@ withTestFlake action =
 spec :: Spec
 spec = aroundAll withTestFlake do
   describe "Nix.lookupAttrPath" do
-    it "evaluates top-level name directly for packages with, without, or with broken src" \flakeDir ->
+    it "succeeds for packages with named src, without src, or with broken src" \flakeDir ->
       withCurrentDirectory flakeDir do
         runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgWithSrc")) `shouldReturn` Right "pkgWithSrc"
         runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgNoSrc")) `shouldReturn` Right "pkgNoSrc"
         runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgBrokenSrc")) `shouldReturn` Right "pkgBrokenSrc"
 
-    it "rejects missing attributes, attrsets without top-level name, and mismatched pname" \flakeDir ->
+    it "preserves usable source URLs when top-level name throws or is absent" \flakeDir ->
+      withCurrentDirectory flakeDir do
+        runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgThrowingNameWithSrc") >>= Nix.getSrcUrl)
+          `shouldReturn` Right "https://github.com/example/test/archive/v1.tar.gz"
+        runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgAttrSetWithSrcNoName") >>= Nix.getSrcUrl)
+          `shouldReturn` Right "https://github.com/example/no-name/archive/v1.tar.gz"
+        runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgOriginalSrcOnly") >>= Nix.getSrcUrl)
+          `shouldReturn` Right "https://github.com/example/orig-src/archive/v1.tar.gz"
+
+    it "rejects missing attributes and mismatched pname without running nix -qa" \flakeDir ->
       withCurrentDirectory flakeDir do
         resMissing <- runExceptT (Nix.lookupAttrPath (mkUpdateEnv "missingPkg"))
         case resMissing of
           Left failure -> do
             failure `shouldSatisfy` T.isInfixOf ".#missingPkg"
             failure `shouldNotSatisfy` T.isInfixOf "-qa"
-            failure `shouldNotSatisfy` T.isInfixOf ".src"
-            failure `shouldNotSatisfy` T.isInfixOf ".originalSrc"
           Right attrPath ->
             expectationFailure ("Expected missingPkg lookup to fail, got: " <> T.unpack attrPath)
-        resNoTopName <- runExceptT (Nix.lookupAttrPath (mkUpdateEnv "pkgAttrSetWithSrcNoName"))
-        resNoTopName `shouldSatisfy` isLeft
         resMismatch <- runExceptT (Nix.lookupAttrPath (mkUpdateEnv "realPkgMismatch"))
         resMismatch `shouldSatisfy` isLeft

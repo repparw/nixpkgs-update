@@ -92,7 +92,7 @@ assertNewerVersion updateEnv = do
 
 lookupAttrPath :: (MonadIO m) => UpdateEnv -> ExceptT Text m Text
 lookupAttrPath updateEnv =
-  nixEvalApplyRaw "p: p.name" (packageName updateEnv)
+  getAttrString "name" (packageName updateEnv)
     & fmapRT (const (packageName updateEnv))
 
 getDerivationFile :: (MonadIO m) => Text -> ExceptT Text m Text
