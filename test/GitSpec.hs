@@ -18,200 +18,115 @@ main = hspec spec
 
 spec :: Spec
 spec = do
-  describe "diffFileNamesFromDiff" do
-    it "parses a single-file edit" do
-      let diffText =
-            T.unlines
-              [ "diff --git a/pkgs/by-name/fo/foo/package.nix b/pkgs/by-name/fo/foo/package.nix",
-                "index 1111111..2222222 100644",
-                "--- a/pkgs/by-name/fo/foo/package.nix",
-                "+++ b/pkgs/by-name/fo/foo/package.nix",
-                "@@ -1 +1 @@",
-                "-version = \"1.0\";",
-                "+version = \"1.1\";"
-              ]
-      Git.diffFileNamesFromDiff diffText
-        `shouldBe` Just ["pkgs/by-name/fo/foo/package.nix"]
+  describe "parseRawPatchDiff" do
+    it "parses an empty diff" do
+      Git.parseRawPatchDiff "" `shouldBe` Just ("", [])
 
-    it "parses multi-file edits while preserving order" do
-      let diffText =
+    it "parses single-path, rename, copy, special-char paths, and preserves patch text" do
+      let patch =
             T.unlines
-              [ "diff --git a/pkgs/foo/default.nix b/pkgs/foo/default.nix",
-                "--- a/pkgs/foo/default.nix",
-                "+++ b/pkgs/foo/default.nix",
+              [ "diff --git a/snapshot/package.nix b/snapshot/package.nix",
+                "--- a/snapshot/package.nix",
+                "+++ b/snapshot/package.nix",
                 "@@ -1 +1 @@",
                 "-1",
-                "+2",
-                "diff --git a/pkgs/foo/sources.json b/pkgs/foo/sources.json",
-                "--- a/pkgs/foo/sources.json",
-                "+++ b/pkgs/foo/sources.json",
-                "@@ -1 +1 @@",
-                "-a",
-                "+b"
+                "+diff --git a/fake.nix b/fake.nix"
               ]
-      Git.diffFileNamesFromDiff diffText
-        `shouldBe` Just ["pkgs/foo/default.nix", "pkgs/foo/sources.json"]
-
-    it "parses binary files, deleted files, and staged new files" do
-      let diffText =
-            T.unlines
-              [ "diff --git a/assets/logo.png b/assets/logo.png",
-                "index 1111111..2222222 100644",
-                "Binary files a/assets/logo.png and b/assets/logo.png differ",
-                "diff --git a/pkgs/old.nix b/pkgs/old.nix",
-                "deleted file mode 100644",
-                "index 3333333..0000000",
-                "--- a/pkgs/old.nix",
-                "+++ /dev/null",
-                "@@ -1 +0,0 @@",
-                "-old",
-                "diff --git a/pkgs/new.nix b/pkgs/new.nix",
-                "new file mode 100644",
-                "index 0000000..4444444",
-                "--- /dev/null",
-                "+++ b/pkgs/new.nix",
-                "@@ -0,0 +1 @@",
-                "+new"
+          raw =
+            T.concat
+              [ ":100644 100644 1111111... 0000000... M\0pkgs/with space:quote\"\\t.nix\0",
+                ":100644 100644 2222222 2222222 R100\0pkgs/old.nix\0pkgs/new.nix\0",
+                ":100644 100644 3333333 3333333 C095\0pkgs/src.nix\0pkgs/dst.nix\0",
+                ":120000 100644 4444444 0000000 T\0pkgs/link.nix\0",
+                "\0",
+                patch
               ]
-      Git.diffFileNamesFromDiff diffText
-        `shouldBe` Just ["assets/logo.png", "pkgs/old.nix", "pkgs/new.nix"]
+      Git.parseRawPatchDiff raw
+        `shouldBe` Just
+          ( patch,
+            [ "pkgs/with space:quote\"\\t.nix",
+              "pkgs/new.nix",
+              "pkgs/dst.nix",
+              "pkgs/link.nix"
+            ]
+          )
 
-    it "deduplicates symlink-to-file typechanges while preserving order" do
-      let diffText =
-            T.unlines
-              [ "diff --git a/pkgs/a.nix b/pkgs/a.nix",
-                "deleted file mode 120000",
-                "--- a/pkgs/a.nix",
-                "+++ /dev/null",
-                "@@ -1 +0,0 @@",
-                "-target.nix",
-                "diff --git a/pkgs/a.nix b/pkgs/a.nix",
-                "new file mode 100644",
-                "--- /dev/null",
-                "+++ b/pkgs/a.nix",
-                "@@ -0,0 +1 @@",
-                "+regular file",
-                "diff --git a/pkgs/b.nix b/pkgs/b.nix",
-                "--- a/pkgs/b.nix",
-                "+++ b/pkgs/b.nix",
-                "@@ -1 +1 @@",
-                "-1",
-                "+2"
-              ]
-      Git.diffFileNamesFromDiff diffText
-        `shouldBe` Just ["pkgs/a.nix", "pkgs/b.nix"]
-
-    it "ignores hunk lines containing diff --git" do
-      let diffText =
-            T.unlines
-              [ "diff --git a/test/fixture.patch b/test/fixture.patch",
-                "--- a/test/fixture.patch",
-                "+++ b/test/fixture.patch",
-                "@@ -1,2 +1,3 @@",
-                " diff --git a/fake/context.nix b/fake/context.nix",
-                "-diff --git a/fake/removed.nix b/fake/removed.nix",
-                "+diff --git a/fake/added.nix b/fake/added.nix"
-              ]
-      Git.diffFileNamesFromDiff diffText
-        `shouldBe` Just ["test/fixture.patch"]
-
-    it "returns Nothing on renames, spaces, C-quoted paths, unsafe chars, non-git headers, and empty diffs" do
+    it "returns Nothing on malformed or interleaved-stderr output" do
       let cases :: [(String, T.Text)]
           cases =
-            [ ("empty diff", ""),
-              ("no diff headers", "just some text\n"),
-              ( "rename",
-                T.unlines
-                  [ "diff --git a/pkgs/old.nix b/pkgs/new.nix",
-                    "similarity index 100%",
-                    "rename from pkgs/old.nix",
-                    "rename to pkgs/new.nix"
-                  ]
-              ),
-              ( "path with spaces",
-                "diff --git a/pkgs/my pkg/default.nix b/pkgs/my pkg/default.nix\n"
-              ),
-              ( "C-quoted path",
-                "diff --git \"a/pkgs/foo\\tbar.nix\" \"b/pkgs/foo\\tbar.nix\"\n"
-              ),
-              ( "path with embedded quote",
-                "diff --git a/pkgs/foo\"bar.nix b/pkgs/foo\"bar.nix\n"
-              ),
-              ( "path with backslash",
-                "diff --git a/pkgs/foo\\bar.nix b/pkgs/foo\\bar.nix\n"
-              ),
-              ( "path with tab",
-                "diff --git a/pkgs/foo\tbar.nix b/pkgs/foo\tbar.nix\n"
-              ),
-              ( "path with carriage return",
-                "diff --git a/pkgs/foo.nix b/pkgs/foo.nix\r\n"
-              ),
-              ( "empty path",
-                "diff --git a/ b/\n"
-              ),
-              ( "combined diff header",
-                "diff --cc pkgs/foo.nix\n"
-              ),
-              ( "noprefix header",
-                "diff --git pkgs/foo.nix pkgs/foo.nix\n"
-              ),
-              ( "mixed valid and ambiguous header",
-                T.unlines
-                  [ "diff --git a/pkgs/ok.nix b/pkgs/ok.nix",
-                    "diff --git a/pkgs/old.nix b/pkgs/new.nix"
-                  ]
-              )
+            [ ("leading stderr warning", "warning: CRLF\n:100644 100644 1111111 0000000 M\0a.nix\0\0"),
+              ("separator without records", "\0diff --git a/a.nix b/a.nix\n"),
+              ("missing patch separator", ":100644 100644 1111111 0000000 M\0a.nix\0"),
+              ("combined diff record", "::100644 100644 100644 1111111 2222222 0000000 MM\0a.nix\0\0"),
+              ("invalid mode", ":10064 100644 1111111 0000000 M\0a.nix\0\0"),
+              ("invalid hash", ":100644 100644 zzzzzzz 0000000 M\0a.nix\0\0"),
+              ("invalid status", ":100644 100644 1111111 0000000 Z\0a.nix\0\0"),
+              ("empty path", ":100644 100644 1111111 0000000 M\0\0\0"),
+              ("truncated rename", ":100644 100644 1111111 1111111 R100\0old.nix\0")
             ]
-      forM_ cases \(label, diffText) ->
-        (label, Git.diffFileNamesFromDiff diffText) `shouldBe` (label, Nothing)
+      forM_ cases \(label, raw) ->
+        (label, Git.parseRawPatchDiff raw) `shouldBe` (label, Nothing)
 
-    it "matches git diff --name-only on real git diffs and falls back on ambiguous headers" do
+    it "matches git diff and git diff --name-only across git diff prefix and rename configs" do
       withSystemTempDirectory "nixpkgs-update-git-spec" \dir -> do
         let git_ args = runProcess_ $ silently $ proc Tools.git ("-C" : dir : args)
             gitOut args = bytestringToText <$> readProcessStdout_ (proc Tools.git ("-C" : dir : args))
             resetRepo = do
               git_ ["reset", "--hard", "HEAD"]
               git_ ["clean", "-fdx"]
-            checkParity label expectDirect = do
-              diffText <- gitOut ["diff", "HEAD"]
-              expected <- T.lines <$> gitOut ["diff", "HEAD", "--name-only"]
-              case (expectDirect, Git.diffFileNamesFromDiff diffText) of
-                (True, Just actual) -> (label, actual) `shouldBe` (label, expected)
-                (False, Nothing) -> pure ()
-                (_, other) -> expectationFailure $ label <> ": unexpected result " <> show other <> " (expected names: " <> show expected <> ")"
+            checkParity :: String -> [String] -> IO ()
+            checkParity label extraConfig = do
+              rawOut <- gitOut (extraConfig <> ["diff", "--raw", "-p", "-z", "HEAD"])
+              expectedPatch <- gitOut (extraConfig <> ["diff", "HEAD"])
+              expectedFiles <- T.lines <$> gitOut (extraConfig <> ["diff", "HEAD", "--name-only"])
+              (label, Git.parseRawPatchDiff rawOut)
+                `shouldBe` (label, Just (expectedPatch, expectedFiles))
 
         git_ ["init", "-q"]
         git_ ["config", "user.name", "Test"]
         git_ ["config", "user.email", "test@example.com"]
-        TIO.writeFile (dir </> "a.nix") "1\n"
+        TIO.writeFile (dir </> "package.nix") "1\n"
         TIO.writeFile (dir </> "b.nix") "2\n"
+        TIO.writeFile (dir </> "copy_src.nix") (T.replicate 10 "hello world\n")
         TIO.writeFile (dir </> "del.nix") "old\n"
         TIO.writeFile (dir </> "with space.nix") "s\n"
-        createSymbolicLink "a.nix" (dir </> "link.nix")
+        createSymbolicLink "package.nix" (dir </> "link.nix")
         git_ ["add", "."]
         git_ ["commit", "-q", "-m", "init"]
 
-        -- Single-file edit with hunk line containing diff --git
-        TIO.writeFile (dir </> "a.nix") "diff --git a/fake.nix b/fake.nix\n"
-        checkParity "single edit with hunk diff line" True
+        -- Empty diff
+        checkParity "empty diff" []
+
+        -- Custom diff.srcPrefix and diff.dstPrefix (regression for a/snapshot/ & b/snapshot/)
+        TIO.writeFile (dir </> "package.nix") "diff --git a/fake.nix b/fake.nix\n"
+        checkParity
+          "custom diff.srcPrefix and diff.dstPrefix"
+          ["-c", "diff.srcPrefix=a/snapshot/", "-c", "diff.dstPrefix=b/snapshot/"]
+        checkParity "diff.noprefix=true" ["-c", "diff.noprefix=true"]
+        checkParity "diff.mnemonicPrefix=true" ["-c", "diff.mnemonicPrefix=true"]
         resetRepo
 
-        -- Multi-file + deleted + staged new + symlink-to-file typechange
-        TIO.writeFile (dir </> "a.nix") "changed\n"
+        -- Multi-file + deleted + staged new + symlink-to-file typechange + path with space
+        TIO.writeFile (dir </> "package.nix") "changed\n"
         removeFile (dir </> "del.nix")
         TIO.writeFile (dir </> "new.nix") "added\n"
         git_ ["add", "new.nix"]
         removeFile (dir </> "link.nix")
         TIO.writeFile (dir </> "link.nix") "now regular file\n"
-        checkParity "multi + delete + staged new + typechange" True
-        resetRepo
-
-        -- Rename (staged) -> fallback
-        git_ ["mv", "b.nix", "renamed.nix"]
-        checkParity "rename" False
-        resetRepo
-
-        -- Path with space -> fallback
         TIO.writeFile (dir </> "with space.nix") "changed\n"
-        checkParity "path with space" False
+        checkParity
+          "multi + delete + staged new + typechange + space"
+          ["-c", "diff.srcPrefix=a/snapshot/", "-c", "diff.dstPrefix=b/snapshot/"]
+        resetRepo
+
+        -- Rename (staged)
+        git_ ["mv", "b.nix", "renamed.nix"]
+        checkParity "rename" []
+        resetRepo
+
+        -- Copy (diff.renames=copies)
+        TIO.writeFile (dir </> "copy_src.nix") (T.replicate 10 "hello world\n" <> "extra\n")
+        TIO.writeFile (dir </> "copy_dst.nix") (T.replicate 10 "hello world\n")
+        git_ ["add", "copy_dst.nix"]
+        checkParity "copy" ["-c", "diff.renames=copies"]
         resetRepo

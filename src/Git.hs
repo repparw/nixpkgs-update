@@ -9,7 +9,8 @@ module Git
     delete1,
     diff,
     diffFileNames,
-    diffFileNamesFromDiff,
+    diffWithFileNames,
+    parseRawPatchDiff,
     fetch,
     fetchIfStale,
     headRev,
@@ -26,7 +27,7 @@ import Control.Concurrent
 import Control.Exception
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
-import qualified Data.Set as S
+import Data.Char (isDigit, isHexDigit, isOctDigit)
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
 import Data.Time.Clock (addUTCTime, getCurrentTime)
@@ -99,30 +100,69 @@ diffFileNames branch =
   readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only"])
     & fmapRT T.lines
 
-diffFileNamesFromDiff :: Text -> Maybe [Text]
-diffFileNamesFromDiff diffText =
-  case filter (T.isPrefixOf "diff --") (T.lines diffText) of
-    [] -> Nothing
-    headers -> dedupPreserveOrder <$> traverse parseHeader headers
+-- | Run @git diff --raw -p -z <branch>@ so both the unified patch and
+-- machine-readable NUL-delimited path records are obtained in one invocation.
+-- Falls back to separate @diff@ and @diffFileNames@ calls if the output cannot
+-- be parsed (for example, if stderr warnings were interleaved).
+diffWithFileNames :: (MonadIO m) => Text -> ExceptT Text m (Text, [Text])
+diffWithFileNames branch = do
+  rawOutput <- readProcessInterleavedNoIndexIssue_ $ procGit ["diff", "--raw", "-p", "-z", T.unpack branch]
+  case parseRawPatchDiff rawOutput of
+    Just result -> pure result
+    Nothing -> do
+      patchText <- diff branch
+      files <- diffFileNames branch
+      pure (patchText, files)
+
+-- | Parse the output of @git diff --raw -p -z <branch>@ into
+-- @(patchText, changedFiles)@.
+parseRawPatchDiff :: Text -> Maybe (Text, [Text])
+parseRawPatchDiff rawOutput
+  | T.null rawOutput = Just ("", [])
+  | otherwise = go [] rawOutput
   where
-    parseHeader line = do
-      rest <- T.stripPrefix "diff --git a/" line
-      let (leftPath, afterSpace) = T.breakOn " " rest
-      rightPath <- T.stripPrefix " b/" afterSpace
-      guard (not (T.null leftPath))
-      guard (leftPath == rightPath)
-      guard (not (T.any isAmbiguousChar leftPath))
-      pure leftPath
+    go acc rest =
+      case T.uncons rest of
+        Just ('\0', patchText) -> do
+          guard (not (null acc))
+          pure (patchText, reverse acc)
+        Just (':', afterColon) -> do
+          (meta, afterMeta) <- splitNul afterColon
+          needsTwoPaths <- parseRawMeta meta
+          if needsTwoPaths
+            then do
+              (srcPath, afterSrc) <- splitNul afterMeta
+              (dstPath, nextRest) <- splitNul afterSrc
+              guard (not (T.null srcPath) && not (T.null dstPath))
+              go (dstPath : acc) nextRest
+            else do
+              (path, nextRest) <- splitNul afterMeta
+              guard (not (T.null path))
+              go (path : acc) nextRest
+        _ -> Nothing
 
-    isAmbiguousChar c =
-      c == ' ' || c == '"' || c == '\\' || c == '\t' || c == '\r'
+    splitNul t =
+      let (before, after) = T.breakOn "\0" t
+       in case T.uncons after of
+            Just ('\0', remainder) -> Just (before, remainder)
+            _ -> Nothing
 
-    dedupPreserveOrder = go S.empty
-      where
-        go _ [] = []
-        go seen (x : xs)
-          | S.member x seen = go seen xs
-          | otherwise = x : go (S.insert x seen) xs
+    parseRawMeta meta =
+      case T.splitOn " " meta of
+        [srcMode, dstMode, srcHash, dstHash, statusText] -> do
+          guard (isMode srcMode && isMode dstMode && isHash srcHash && isHash dstHash)
+          case T.uncons statusText of
+            Just (c, score)
+              | c `elem` ("RC" :: String) && T.all isDigit score -> Just True
+              | c `elem` ("ADMTUXB" :: String) && T.all isDigit score -> Just False
+            _ -> Nothing
+        _ -> Nothing
+
+    isMode m = T.length m == 6 && T.all isOctDigit m
+
+    isHash h =
+      let core = fromMaybe h (T.stripSuffix "..." h)
+       in not (T.null core) && T.all isHexDigit core
 
 staleFetchHead :: (MonadIO m) => m Bool
 staleFetchHead =
