@@ -9,6 +9,7 @@ module Git
     delete1,
     diff,
     diffFileNames,
+    diffFileNamesFromDiff,
     fetch,
     fetchIfStale,
     headRev,
@@ -25,6 +26,7 @@ import Control.Concurrent
 import Control.Exception
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
+import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
 import Data.Time.Clock (addUTCTime, getCurrentTime)
@@ -96,6 +98,31 @@ diffFileNames :: (MonadIO m) => Text -> ExceptT Text m [Text]
 diffFileNames branch =
   readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only"])
     & fmapRT T.lines
+
+diffFileNamesFromDiff :: Text -> Maybe [Text]
+diffFileNamesFromDiff diffText =
+  case filter (T.isPrefixOf "diff --") (T.lines diffText) of
+    [] -> Nothing
+    headers -> dedupPreserveOrder <$> traverse parseHeader headers
+  where
+    parseHeader line = do
+      rest <- T.stripPrefix "diff --git a/" line
+      let (leftPath, afterSpace) = T.breakOn " " rest
+      rightPath <- T.stripPrefix " b/" afterSpace
+      guard (not (T.null leftPath))
+      guard (leftPath == rightPath)
+      guard (not (T.any isAmbiguousChar leftPath))
+      pure leftPath
+
+    isAmbiguousChar c =
+      c == ' ' || c == '"' || c == '\\' || c == '\t' || c == '\r'
+
+    dedupPreserveOrder = go S.empty
+      where
+        go _ [] = []
+        go seen (x : xs)
+          | S.member x seen = go seen xs
+          | otherwise = x : go (S.insert x seen) xs
 
 staleFetchHead :: (MonadIO m) => m Bool
 staleFetchHead =

@@ -316,7 +316,10 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
           checkExistingUpdate log updateEnv' existingCommitMsg attrPath
 
     when hasUpdateScript do
-      changedFiles <- Git.diffFileNames mergeBase
+      changedFiles <-
+        case Git.diffFileNamesFromDiff diffAfterRewrites of
+          Just files -> pure files
+          Nothing -> Git.diffFileNames mergeBase
       let rewrittenFile = case changedFiles of [f] -> f; _ -> derivationFile
       assertNotUpdatedOn updateEnv' rewrittenFile "master"
       assertNotUpdatedOn updateEnv' rewrittenFile "staging"
