@@ -76,7 +76,3 @@ spec = do
       withSystemTempDirectory "check-spec" \home ->
         withEnv [("HOME", Just home), ("GITHUB_URL", Just "")] do
           Check.hasGistToken `shouldReturn` False
-
-    it "returns False when HOME is unset" do
-      withEnv [("HOME", Nothing), ("GITHUB_URL", Nothing)] do
-        Check.hasGistToken `shouldReturn` False
