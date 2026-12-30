@@ -6,6 +6,7 @@
 module Check
   ( result,
     -- exposed for testing:
+    hasGistToken,
     hasVersion,
     versionWithoutPath,
   )
@@ -17,7 +18,10 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as T
 import qualified NixpkgsUpdate.Tools as Tools
 import OurPrelude
+import System.Directory (doesFileExist, getHomeDirectory)
+import System.Environment (lookupEnv)
 import System.Exit ()
+import System.IO.Error (tryIOError)
 import Text.Regex.Applicative.Text (RE', (=~))
 import qualified Text.Regex.Applicative.Text as RE
 import Utils (UpdateEnv (..), nixBuildOptions)
@@ -136,6 +140,15 @@ foundVersionInFileNames expectedVersion resultPath =
               <> "\n"
       )
 
+hasGistToken :: IO Bool
+hasGistToken = do
+  mGithubUrl <- lookupEnv "GITHUB_URL"
+  case mGithubUrl of
+    Just url | not (null url) -> pure True
+    _ ->
+      either (const False) id
+        <$> tryIOError (getHomeDirectory >>= \home -> doesFileExist (home </> ".gist"))
+
 treeGist :: String -> IO (Maybe Text)
 treeGist resultPath =
   hush
@@ -167,12 +180,13 @@ result updateEnv resultPath =
   liftIO $ do
     let expectedVersion = newVersion updateEnv
     testsBuild <- checkTestsBuild (packageName updateEnv)
+    gistEnabled <- hasGistToken
     someReports <-
       fromMaybe ""
         <$> foundVersionInOutputs expectedVersion resultPath
           <> foundVersionInFileNames expectedVersion resultPath
-          <> treeGist resultPath
-          <> duGist resultPath
+          <> (if gistEnabled then treeGist resultPath else pure Nothing)
+          <> (if gistEnabled then duGist resultPath else pure Nothing)
     return $
       let testsBuildSummary = checkTestsBuildReport testsBuild
        in [interpolate|

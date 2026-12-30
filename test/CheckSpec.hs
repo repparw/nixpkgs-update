@@ -1,11 +1,29 @@
 module CheckSpec where
 
 import qualified Check
+import Control.Exception (bracket)
+import Data.Foldable (traverse_)
 import qualified Data.Text as T
+import System.Directory (createDirectory)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
 main :: IO ()
 main = hspec spec
+
+withEnv :: [(String, Maybe String)] -> IO a -> IO a
+withEnv overrides action =
+  bracket acquire restore (const action)
+  where
+    acquire = do
+      originals <- traverse (\(k, _) -> (\v -> (k, v)) <$> lookupEnv k) overrides
+      traverse_ apply overrides
+      pure originals
+    restore = traverse_ apply
+    apply (k, Just v) = setEnv k v
+    apply (k, Nothing) = unsetEnv k
 
 spec :: Spec
 spec = do
@@ -30,3 +48,31 @@ spec = do
       Check.versionWithoutPath "/nix/store/z9l2xakz7cgw6yfh83nh542pvc0g4rkq-geeqie-2.0.1" (T.pack "2.0.1") `shouldBe` "(?<!\\Qz9l2xakz7cgw6yfh83nh542pvc0g4rkq-geeqie-\\E)\\Q2.0.1\\E"
       Check.versionWithoutPath "/nix/store/z9l2xakz7cgw6yfh83nh542pvc0g4rkq-abc" (T.pack "2.0.1") `shouldBe` "\\Q2.0.1\\E"
       Check.versionWithoutPath "/nix/store/z9l2xakz7cgw6yfh83nh542pvc0g4rkq-2.0.1-dev" (T.pack "2.0.1") `shouldBe` "(?<!\\Qz9l2xakz7cgw6yfh83nh542pvc0g4rkq-\\E)\\Q2.0.1\\E"
+
+  describe "hasGistToken" do
+    it "returns False when ~/.gist is absent" do
+      withSystemTempDirectory "check-spec" \home ->
+        withEnv [("HOME", Just home), ("GITHUB_URL", Nothing)] do
+          Check.hasGistToken `shouldReturn` False
+
+    it "returns True when ~/.gist is a regular file" do
+      withSystemTempDirectory "check-spec" \home -> do
+        writeFile (home </> ".gist") "token\n"
+        withEnv [("HOME", Just home), ("GITHUB_URL", Nothing)] do
+          Check.hasGistToken `shouldReturn` True
+
+    it "returns False when ~/.gist is a directory" do
+      withSystemTempDirectory "check-spec" \home -> do
+        createDirectory (home </> ".gist")
+        withEnv [("HOME", Just home), ("GITHUB_URL", Nothing)] do
+          Check.hasGistToken `shouldReturn` False
+
+    it "returns True when GITHUB_URL is non-empty" do
+      withSystemTempDirectory "check-spec" \home ->
+        withEnv [("HOME", Just home), ("GITHUB_URL", Just "https://github.example.com")] do
+          Check.hasGistToken `shouldReturn` True
+
+    it "returns False when GITHUB_URL is empty and ~/.gist is absent" do
+      withSystemTempDirectory "check-spec" \home ->
+        withEnv [("HOME", Just home), ("GITHUB_URL", Just "")] do
+          Check.hasGistToken `shouldReturn` False
