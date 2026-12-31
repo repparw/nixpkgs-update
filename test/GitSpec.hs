@@ -7,8 +7,8 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import qualified Git
 import qualified NixpkgsUpdate.Tools as Tools
-import OurPrelude (bytestringToText, proc, readProcessStdout_, runProcess_, silently, (</>))
-import System.Directory (removeFile)
+import OurPrelude (bytestringToText, proc, readProcessStdout_, runExceptT, runProcess_, silently, (</>))
+import System.Directory (removeFile, withCurrentDirectory)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createSymbolicLink)
 import Test.Hspec
@@ -67,7 +67,7 @@ spec = do
       forM_ cases \(label, raw) ->
         (label, Git.parseRawPatchDiff raw) `shouldBe` (label, Nothing)
 
-    it "matches git diff and git diff --name-only across git diff prefix and rename configs" do
+    it "matches git diff and git diff --name-only -z across git diff prefix and rename configs" do
       withSystemTempDirectory "nixpkgs-update-git-spec" \dir -> do
         let git_ args = runProcess_ $ silently $ proc Tools.git ("-C" : dir : args)
             gitOut args = bytestringToText <$> readProcessStdout_ (proc Tools.git ("-C" : dir : args))
@@ -78,7 +78,9 @@ spec = do
             checkParity label extraConfig = do
               rawOut <- gitOut (extraConfig <> ["diff", "--raw", "-p", "-z", "HEAD"])
               expectedPatch <- gitOut (extraConfig <> ["diff", "HEAD"])
-              expectedFiles <- T.lines <$> gitOut (extraConfig <> ["diff", "HEAD", "--name-only"])
+              expectedFiles <-
+                filter (not . T.null) . T.splitOn "\0"
+                  <$> gitOut (extraConfig <> ["diff", "HEAD", "--name-only", "-z"])
               (label, Git.parseRawPatchDiff rawOut)
                 `shouldBe` (label, Just (expectedPatch, expectedFiles))
 
@@ -130,3 +132,38 @@ spec = do
         git_ ["add", "copy_dst.nix"]
         checkParity "copy" ["-c", "diff.renames=copies"]
         resetRepo
+
+  describe "diffWithFileNames" do
+    it "preserves literal filenames on forced fallback and works with Git.show" do
+      withSystemTempDirectory "nixpkgs-update-git-fallback-spec" \dir -> do
+        let git_ args = runProcess_ $ silently $ proc Tools.git ("-C" : dir : args)
+            specialPath = "caf\x00e9\ttab.nix" :: T.Text
+            specialFile = dir </> T.unpack specialPath
+
+        git_ ["init", "-q"]
+        git_ ["config", "user.name", "Test"]
+        git_ ["config", "user.email", "test@example.com"]
+        git_ ["config", "core.quotePath", "true"]
+        TIO.writeFile specialFile "old\n"
+        git_ ["add", "."]
+        git_ ["commit", "-q", "-m", "init"]
+        git_ ["update-ref", "refs/remotes/upstream/master", "HEAD"]
+
+        withCurrentDirectory dir do
+          -- Empty diff on forced fallback
+          emptyFallback <- runExceptT $ Git.diffWithFileNamesWith (const Nothing) "HEAD"
+          emptyFallback `shouldBe` Right ("", [])
+
+          -- Modify path that line-oriented --name-only would quote
+          TIO.writeFile specialFile "new\n"
+          fastResult <- runExceptT $ Git.diffWithFileNames "HEAD"
+          fallbackResult <- runExceptT $ Git.diffWithFileNamesWith (const Nothing) "HEAD"
+          fallbackResult `shouldBe` fastResult
+          fmap snd fallbackResult `shouldBe` Right [specialPath]
+
+          case fallbackResult of
+            Right (_, [returnedPath]) -> do
+              shown <- runExceptT $ Git.show "master" returnedPath
+              shown `shouldBe` Right "old\n"
+            other ->
+              expectationFailure ("expected single changed file, got: " <> show other)

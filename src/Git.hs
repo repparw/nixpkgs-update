@@ -10,6 +10,7 @@ module Git
     diff,
     diffFileNames,
     diffWithFileNames,
+    diffWithFileNamesWith,
     parseRawPatchDiff,
     fetch,
     fetchIfStale,
@@ -97,17 +98,26 @@ diff branch = readProcessInterleavedNoIndexIssue_ $ procGit ["diff", T.unpack br
 
 diffFileNames :: (MonadIO m) => Text -> ExceptT Text m [Text]
 diffFileNames branch =
-  readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only"])
-    & fmapRT T.lines
+  readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only", "-z"])
+    & fmapRT (filter (not . T.null) . T.splitOn "\0")
 
 -- | Run @git diff --raw -p -z <branch>@ so both the unified patch and
 -- machine-readable NUL-delimited path records are obtained in one invocation.
 -- Falls back to separate @diff@ and @diffFileNames@ calls if the output cannot
 -- be parsed (for example, if stderr warnings were interleaved).
 diffWithFileNames :: (MonadIO m) => Text -> ExceptT Text m (Text, [Text])
-diffWithFileNames branch = do
+diffWithFileNames = diffWithFileNamesWith parseRawPatchDiff
+
+-- | Like 'diffWithFileNames', parameterized by the raw-patch parser so callers
+-- and tests can exercise the fallback path deterministically.
+diffWithFileNamesWith ::
+  (MonadIO m) =>
+  (Text -> Maybe (Text, [Text])) ->
+  Text ->
+  ExceptT Text m (Text, [Text])
+diffWithFileNamesWith parseRaw branch = do
   rawOutput <- readProcessInterleavedNoIndexIssue_ $ procGit ["diff", "--raw", "-p", "-z", T.unpack branch]
-  case parseRawPatchDiff rawOutput of
+  case parseRaw rawOutput of
     Just result -> pure result
     Nothing -> do
       patchText <- diff branch
