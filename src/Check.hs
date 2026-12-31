@@ -6,6 +6,7 @@
 module Check
   ( result,
     -- exposed for testing:
+    foundVersionInOutputs,
     hasVersion,
     versionWithoutPath,
   )
@@ -104,9 +105,13 @@ foundVersionInOutputs expectedVersion resultPath =
     <$> runExceptT
       ( do
           let regex = versionWithoutPath resultPath expectedVersion
-          (exitCode, _) <-
+          exitCode <-
             proc "grep" ["-rP", regex, resultPath]
-              & ourReadProcessInterleaved
+              & setStdin nullStream
+              & setStdout nullStream
+              & setStderr nullStream
+              & runProcess
+              & tryIOTextET
           case exitCode of
             ExitSuccess ->
               return $
