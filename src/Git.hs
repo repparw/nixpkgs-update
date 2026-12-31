@@ -174,7 +174,14 @@ mergeBase = do
 findAutoUpdateBranchMessage :: (MonadIO m) => Text -> ExceptT Text m (Maybe Text)
 findAutoUpdateBranchMessage pName = do
   remoteBranches <-
-    readProcessInterleavedNoIndexIssue_ (procGit ["branch", "--remote", "--format=%(refname:short) %(subject)"])
+    readProcessInterleavedNoIndexIssue_
+      ( procGit
+          [ "for-each-ref",
+            "--format=%(refname:short) %(subject)",
+            "--",
+            T.unpack ("refs/remotes/origin/" <> branchPrefix <> pName)
+          ]
+      )
       & fmapRT (T.lines >>> fmap (T.strip >>> T.breakOn " "))
   return $
     lookup ("origin/" <> branchPrefix <> pName) remoteBranches
