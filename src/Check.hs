@@ -6,6 +6,7 @@
 module Check
   ( result,
     -- exposed for testing:
+    foundVersionInFileNames,
     hasVersion,
     versionWithoutPath,
   )
@@ -119,22 +120,27 @@ foundVersionInOutputs expectedVersion resultPath =
       )
 
 foundVersionInFileNames :: Text -> String -> IO (Maybe Text)
-foundVersionInFileNames expectedVersion resultPath =
-  hush
-    <$> runExceptT
-      ( do
-          (_, contents) <-
-            shell ("find " <> resultPath) & ourReadProcessInterleaved
-          (contents =~ versionRegex expectedVersion)
-            & hoistMaybe
-            & noteT (T.pack "Expected version not found")
-          return $
-            "- found "
-              <> expectedVersion
-              <> " in filename of file in "
-              <> T.pack resultPath
-              <> "\n"
-      )
+foundVersionInFileNames expectedVersion resultPath
+  | hasVersion (T.pack resultPath) expectedVersion =
+      return $ Just foundMessage
+  | otherwise =
+      hush
+        <$> runExceptT
+          ( do
+              (_, contents) <-
+                shell ("find " <> resultPath) & ourReadProcessInterleaved
+              (contents =~ versionRegex expectedVersion)
+                & hoistMaybe
+                & noteT (T.pack "Expected version not found")
+              return foundMessage
+          )
+  where
+    foundMessage =
+      "- found "
+        <> expectedVersion
+        <> " in filename of file in "
+        <> T.pack resultPath
+        <> "\n"
 
 treeGist :: String -> IO (Maybe Text)
 treeGist resultPath =
