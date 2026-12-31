@@ -9,6 +9,9 @@ module Git
     delete1,
     diff,
     diffFileNames,
+    diffWithFileNames,
+    diffWithFileNamesWith,
+    parseRawPatchDiff,
     fetch,
     fetchIfStale,
     headRev,
@@ -25,6 +28,7 @@ import Control.Concurrent
 import Control.Exception
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
+import Data.Char (isDigit, isHexDigit, isOctDigit)
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
 import Data.Time.Clock (addUTCTime, getCurrentTime)
@@ -94,8 +98,81 @@ diff branch = readProcessInterleavedNoIndexIssue_ $ procGit ["diff", T.unpack br
 
 diffFileNames :: (MonadIO m) => Text -> ExceptT Text m [Text]
 diffFileNames branch =
-  readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only"])
-    & fmapRT T.lines
+  readProcessStdoutNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only", "-z"])
+    & fmapRT (filter (not . T.null) . T.splitOn "\0")
+
+-- | Run @git diff --raw -p -z <branch>@ so both the unified patch and
+-- machine-readable NUL-delimited path records are obtained in one invocation.
+-- Falls back to separate @diff@ and @diffFileNames@ calls if the output cannot
+-- be parsed.
+diffWithFileNames :: (MonadIO m) => Text -> ExceptT Text m (Text, [Text])
+diffWithFileNames = diffWithFileNamesWith parseRawPatchDiff
+
+-- | Like 'diffWithFileNames', parameterized by the raw-patch parser so callers
+-- and tests can exercise the fallback path deterministically.
+diffWithFileNamesWith ::
+  (MonadIO m) =>
+  (Text -> Maybe (Text, [Text])) ->
+  Text ->
+  ExceptT Text m (Text, [Text])
+diffWithFileNamesWith parseRaw branch = do
+  rawOutput <- readProcessStdoutNoIndexIssue_ $ procGit ["diff", "--raw", "-p", "-z", T.unpack branch]
+  case parseRaw rawOutput of
+    Just result -> pure result
+    Nothing -> do
+      patchText <- diff branch
+      files <- diffFileNames branch
+      pure (patchText, files)
+
+-- | Parse the output of @git diff --raw -p -z <branch>@ into
+-- @(patchText, changedFiles)@.
+parseRawPatchDiff :: Text -> Maybe (Text, [Text])
+parseRawPatchDiff rawOutput
+  | T.null rawOutput = Just ("", [])
+  | otherwise = go [] rawOutput
+  where
+    go acc rest =
+      case T.uncons rest of
+        Just ('\0', patchText) -> do
+          guard (not (null acc))
+          pure (patchText, reverse acc)
+        Just (':', afterColon) -> do
+          (meta, afterMeta) <- splitNul afterColon
+          needsTwoPaths <- parseRawMeta meta
+          if needsTwoPaths
+            then do
+              (srcPath, afterSrc) <- splitNul afterMeta
+              (dstPath, nextRest) <- splitNul afterSrc
+              guard (not (T.null srcPath) && not (T.null dstPath))
+              go (dstPath : acc) nextRest
+            else do
+              (path, nextRest) <- splitNul afterMeta
+              guard (not (T.null path))
+              go (path : acc) nextRest
+        _ -> Nothing
+
+    splitNul t =
+      let (before, after) = T.breakOn "\0" t
+       in case T.uncons after of
+            Just ('\0', remainder) -> Just (before, remainder)
+            _ -> Nothing
+
+    parseRawMeta meta =
+      case T.splitOn " " meta of
+        [srcMode, dstMode, srcHash, dstHash, statusText] -> do
+          guard (isMode srcMode && isMode dstMode && isHash srcHash && isHash dstHash)
+          case T.uncons statusText of
+            Just (c, score)
+              | c `elem` ("RC" :: String) && T.all isDigit score -> Just True
+              | c `elem` ("ADMTUXB" :: String) && T.all isDigit score -> Just False
+            _ -> Nothing
+        _ -> Nothing
+
+    isMode m = T.length m == 6 && T.all isOctDigit m
+
+    isHash h =
+      let core = fromMaybe h (T.stripSuffix "..." h)
+       in not (T.null core) && T.all isHexDigit core
 
 staleFetchHead :: (MonadIO m) => m Bool
 staleFetchHead =
@@ -233,6 +310,20 @@ runProcessNoIndexIssue_ config = tryIOTextET go
               threadDelay 100000
               go
         ExitSuccess -> return ()
+        ExitFailure _ -> throw $ ExitCodeException code config out e
+
+readProcessStdoutNoIndexIssue_ ::
+  (MonadIO m) => ProcessConfig () () () -> ExceptT Text m Text
+readProcessStdoutNoIndexIssue_ config = tryIOTextET go
+  where
+    go = do
+      (code, out, e) <- readProcess config
+      case code of
+        ExitFailure 128
+          | "index.lock" `BS.isInfixOf` BSL.toStrict e -> do
+              threadDelay 100000
+              go
+        ExitSuccess -> return $ bytestringToText out
         ExitFailure _ -> throw $ ExitCodeException code config out e
 
 readProcessInterleavedNoIndexIssue_ ::

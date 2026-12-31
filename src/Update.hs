@@ -266,7 +266,10 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
     ----------------------------------------------------------------------------
 
     -- Compute the diff and get updated values
-    diffAfterRewrites <- Git.diff mergeBase
+    (diffAfterRewrites, changedFiles) <-
+      if hasUpdateScript
+        then Git.diffWithFileNames mergeBase
+        else (\d -> (d, [])) <$> Git.diff mergeBase
     tryAssert
       "The diff was empty after rewrites."
       (diffAfterRewrites /= T.empty)
@@ -316,7 +319,6 @@ updateAttrPath log mergeBase updateEnv@UpdateEnv {..} attrPath = do
           checkExistingUpdate log updateEnv' existingCommitMsg attrPath
 
     when hasUpdateScript do
-      changedFiles <- Git.diffFileNames mergeBase
       let rewrittenFile = case changedFiles of [f] -> f; _ -> derivationFile
       assertNotUpdatedOn updateEnv' rewrittenFile "master"
       assertNotUpdatedOn updateEnv' rewrittenFile "staging"
