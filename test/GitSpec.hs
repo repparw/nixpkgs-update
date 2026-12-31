@@ -7,7 +7,7 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import qualified Git
 import qualified NixpkgsUpdate.Tools as Tools
-import OurPrelude (bytestringToText, proc, readProcessStdout_, runExceptT, runProcess_, silently, (</>))
+import OurPrelude (bytestringToText, proc, readProcess, readProcessStdout_, runExceptT, runProcess_, silently, (</>))
 import System.Directory (removeFile, withCurrentDirectory)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createSymbolicLink)
@@ -160,6 +160,41 @@ spec = do
           fallbackResult <- runExceptT $ Git.diffWithFileNamesWith (const Nothing) "HEAD"
           fallbackResult `shouldBe` fastResult
           fmap snd fallbackResult `shouldBe` Right [specialPath]
+
+          case fallbackResult of
+            Right (_, [returnedPath]) -> do
+              shown <- runExceptT $ Git.show "master" returnedPath
+              shown `shouldBe` Right "old\n"
+            other ->
+              expectationFailure ("expected single changed file, got: " <> show other)
+
+    it "ignores stderr warnings such as core.safecrlf=warn on raw and fallback paths" do
+      withSystemTempDirectory "nixpkgs-update-git-stderr-spec" \dir -> do
+        let git_ args = runProcess_ $ silently $ proc Tools.git ("-C" : dir : args)
+            gitOut args = bytestringToText <$> readProcessStdout_ (proc Tools.git ("-C" : dir : args))
+            testFile = dir </> "test.nix"
+
+        git_ ["init", "-q"]
+        git_ ["config", "user.name", "Test"]
+        git_ ["config", "user.email", "test@example.com"]
+        TIO.writeFile testFile "old\n"
+        git_ ["add", "test.nix"]
+        git_ ["commit", "-q", "-m", "init"]
+        git_ ["update-ref", "refs/remotes/upstream/master", "HEAD"]
+        git_ ["config", "core.autocrlf", "true"]
+        git_ ["config", "core.safecrlf", "warn"]
+        TIO.writeFile testFile "new\n"
+
+        (_, _, stderrBytes) <- readProcess $ proc Tools.git ("-C" : dir : ["diff", "HEAD", "--name-only", "-z"])
+        T.null (bytestringToText stderrBytes) `shouldBe` False
+
+        expectedPatch <- gitOut ["diff", "HEAD"]
+        withCurrentDirectory dir do
+          fastResult <- runExceptT $ Git.diffWithFileNames "HEAD"
+          fastResult `shouldBe` Right (expectedPatch, ["test.nix"])
+
+          fallbackResult <- runExceptT $ Git.diffWithFileNamesWith (const Nothing) "HEAD"
+          fmap snd fallbackResult `shouldBe` Right ["test.nix"]
 
           case fallbackResult of
             Right (_, [returnedPath]) -> do

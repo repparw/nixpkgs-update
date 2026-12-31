@@ -98,13 +98,13 @@ diff branch = readProcessInterleavedNoIndexIssue_ $ procGit ["diff", T.unpack br
 
 diffFileNames :: (MonadIO m) => Text -> ExceptT Text m [Text]
 diffFileNames branch =
-  readProcessInterleavedNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only", "-z"])
+  readProcessStdoutNoIndexIssue_ (procGit ["diff", T.unpack branch, "--name-only", "-z"])
     & fmapRT (filter (not . T.null) . T.splitOn "\0")
 
 -- | Run @git diff --raw -p -z <branch>@ so both the unified patch and
 -- machine-readable NUL-delimited path records are obtained in one invocation.
 -- Falls back to separate @diff@ and @diffFileNames@ calls if the output cannot
--- be parsed (for example, if stderr warnings were interleaved).
+-- be parsed.
 diffWithFileNames :: (MonadIO m) => Text -> ExceptT Text m (Text, [Text])
 diffWithFileNames = diffWithFileNamesWith parseRawPatchDiff
 
@@ -116,7 +116,7 @@ diffWithFileNamesWith ::
   Text ->
   ExceptT Text m (Text, [Text])
 diffWithFileNamesWith parseRaw branch = do
-  rawOutput <- readProcessInterleavedNoIndexIssue_ $ procGit ["diff", "--raw", "-p", "-z", T.unpack branch]
+  rawOutput <- readProcessStdoutNoIndexIssue_ $ procGit ["diff", "--raw", "-p", "-z", T.unpack branch]
   case parseRaw rawOutput of
     Just result -> pure result
     Nothing -> do
@@ -310,6 +310,20 @@ runProcessNoIndexIssue_ config = tryIOTextET go
               threadDelay 100000
               go
         ExitSuccess -> return ()
+        ExitFailure _ -> throw $ ExitCodeException code config out e
+
+readProcessStdoutNoIndexIssue_ ::
+  (MonadIO m) => ProcessConfig () () () -> ExceptT Text m Text
+readProcessStdoutNoIndexIssue_ config = tryIOTextET go
+  where
+    go = do
+      (code, out, e) <- readProcess config
+      case code of
+        ExitFailure 128
+          | "index.lock" `BS.isInfixOf` BSL.toStrict e -> do
+              threadDelay 100000
+              go
+        ExitSuccess -> return $ bytestringToText out
         ExitFailure _ -> throw $ ExitCodeException code config out e
 
 readProcessInterleavedNoIndexIssue_ ::
